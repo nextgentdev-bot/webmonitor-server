@@ -10,7 +10,7 @@ import { Check, DomainRun, Run, Setting, TrafficRun, TrafficWebsite, Website } f
 import { cancelRun, enqueueRun, maybeFinalizeRun, reconcileLastCheck, runDetails } from './queue.js';
 import { cancelDomainRun, enqueueDomainRun, reconcileDomainRuns } from './domain-queue.js';
 import { cancelTrafficRun, deleteTrafficWebsites, enqueueTrafficRun, migrateLegacyTrafficWebsites, reconcileTrafficRuns } from './traffic-queue.js';
-import { analyticsDateRangeError, discoverGoogleTrafficProperties, inspectGoogleAnalyticsReports, inspectGoogleTraffic, isValidSearchConsoleSiteUrl, latestTrafficUpdate, matchAnalyticsProperty, matchSearchConsoleSite, trafficDateRange, trafficReportRangeErrors } from './google-traffic.js';
+import { analyticsDateRangeError, discoverGoogleTrafficProperties, inspectGoogleAnalyticsReports, inspectGoogleTraffic, isValidSearchConsoleSiteUrl, latestTrafficUpdate, matchAnalyticsProperty, matchSearchConsoleSite, searchConsoleToday, trafficDateRange, trafficReportRangeErrors } from './google-traffic.js';
 import { buildCheckPauseUpdate } from './check-options.js';
 import { countHealthyWebsites, countOpenPriorityChecks, latestCheckPerWebsite, nameFromUrl, normalizeUrl, parseBulkText, summarizeWebsiteProgress, toCsv } from './utils.js';
 import { createGoogleAuthorizationUrl, createResultsSheet, disableGoogleSheetSync, exchangeGoogleAuthorizationCode, googleSheetsStatus, pendingSheetRowCount, syncPendingSheetRows } from './google-sheets.js';
@@ -395,7 +395,7 @@ app.get('/api/traffic/status', async (_req, res, next) => {
 			TrafficRun.findOne().sort({ startedAt: -1 }).lean(),
 			TrafficWebsite.find().sort({ sortOrder: 1, _id: 1 }).select('name url active traffic').lean()
 		]);
-		res.json({ today: trafficDateRange().endDate, run, websites });
+		res.json({ today: trafficDateRange().endDate, searchConsoleToday: searchConsoleToday(), run, websites });
 	} catch (error) { next(error); }
 });
 app.post('/api/traffic/discover', async (_req, res, next) => {
@@ -459,7 +459,11 @@ app.post('/api/traffic/sites/:id/report', async (req, res, next) => {
 		await TrafficWebsite.updateOne({ _id: website._id }, { $set: { 'traffic.reportRanges': reportRanges } });
 		const report = await inspectGoogleTraffic(website, {
 			analyticsRange: { startDate: reportRanges.analyticsStartDate, endDate: reportRanges.analyticsEndDate },
-			searchConsoleRange: { startDate: reportRanges.searchConsoleStartDate, endDate: reportRanges.searchConsoleEndDate }
+			searchConsoleRange: {
+				startDate: reportRanges.searchConsoleStartDate,
+				endDate: reportRanges.searchConsoleEndDate,
+				dataState: ranges.searchConsoleDataState === 'hourly_all' ? 'hourly_all' : 'all'
+			}
 		}, { includeAnalyticsOverview: true });
 		await TrafficWebsite.updateOne({ _id: website._id }, { $set: {
 			'traffic.reportRanges': reportRanges,

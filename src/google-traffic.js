@@ -194,11 +194,22 @@ export function trafficDateRange(now = new Date(), timeZone = config.defaultTime
   return { startDate: date, endDate: date };
 }
 
-export function searchConsoleDateRange(now = new Date(), timeZone = config.defaultTimezone) {
-  const date = new Date(`${localDate(now, timeZone)}T00:00:00.000Z`);
-  date.setUTCDate(date.getUTCDate() - 3);
+export function searchConsoleToday(now = new Date()) {
+  return localDate(now, 'America/Los_Angeles');
+}
+
+export function searchConsoleDateRange(now = new Date()) {
+  const date = new Date(`${searchConsoleToday(now)}T00:00:00.000Z`);
+  date.setUTCDate(date.getUTCDate() - 1);
   const latestDate = date.toISOString().slice(0, 10);
   return { startDate: latestDate, endDate: latestDate };
+}
+
+export function searchConsoleHourlyDateRange(now = new Date()) {
+  const endDate = localDate(now, 'America/Los_Angeles');
+  const start = new Date(`${endDate}T00:00:00.000Z`);
+  start.setUTCDate(start.getUTCDate() - 1);
+  return { startDate: start.toISOString().slice(0, 10), endDate };
 }
 
 export function latestTrafficUpdate(result, now = new Date()) {
@@ -225,17 +236,21 @@ export function analyticsTodayRange(now = new Date(), timeZone = config.defaultT
   return { startDate: date, endDate: date };
 }
 
-export function analyticsDateRangeError(startDate, endDate, today = trafficDateRange().endDate) {
+export function analyticsDateRangeError(startDate, endDate, today = trafficDateRange().endDate, latestDateLabel = 'today') {
   const isDate = (value) => /^\d{4}-\d{2}-\d{2}$/.test(value)
     && !Number.isNaN(Date.parse(`${value}T00:00:00.000Z`))
     && new Date(`${value}T00:00:00.000Z`).toISOString().slice(0, 10) === value;
   if (!isDate(startDate) || !isDate(endDate)) return 'Enter valid start and end dates.';
   if (startDate > endDate) return 'Start date must be on or before end date.';
-  if (endDate > today) return `End date cannot be after today (${today}).`;
+  if (endDate > today) return `End date cannot be after ${latestDateLabel} (${today}).`;
   return '';
 }
 
-export function trafficReportRangeErrors(ranges, today = trafficDateRange().endDate) {
+export function trafficReportRangeErrors(
+  ranges,
+  today = trafficDateRange().endDate,
+  searchConsoleMaxDate = searchConsoleDateRange().endDate
+) {
   return {
     analytics: analyticsDateRangeError(
       String(ranges.analyticsStartDate || ''),
@@ -245,7 +260,8 @@ export function trafficReportRangeErrors(ranges, today = trafficDateRange().endD
     searchConsole: analyticsDateRangeError(
       String(ranges.searchConsoleStartDate || ''),
       String(ranges.searchConsoleEndDate || ''),
-      today
+      searchConsoleMaxDate,
+      'the latest available day'
     )
   };
 }
@@ -522,17 +538,40 @@ export async function refreshGoogleRealtimeUsers(websites) {
   }));
 }
 
+function searchConsoleRequestBody(range, options = {}) {
+  return {
+    startDate: range.startDate,
+    endDate: range.endDate,
+    dataState: 'all',
+    type: 'web',
+    ...options
+  };
+}
+
+function aggregateSearchConsoleRows(rows) {
+  const totals = rows.reduce((result, row) => ({
+    clicks: result.clicks + row.clicks,
+    impressions: result.impressions + row.impressions,
+    weightedPosition: result.weightedPosition + row.position * row.impressions
+  }), { clicks: 0, impressions: 0, weightedPosition: 0 });
+  return {
+    clicks: totals.clicks,
+    impressions: totals.impressions,
+    ctr: totals.impressions ? totals.clicks / totals.impressions : 0,
+    position: totals.impressions ? totals.weightedPosition / totals.impressions : 0
+  };
+}
+
 async function searchConsoleReport(website, range, token) {
   const siteUrl = website.traffic.searchConsoleSiteUrl;
+  if (range.dataState === 'hourly_all') {
+    const hourlyRows = await readSearchConsoleDailyReport(siteUrl, range, token);
+    return aggregateSearchConsoleRows(hourlyRows);
+  }
   const url = `${searchConsoleApi}/sites/${encodeURIComponent(siteUrl)}/searchAnalytics/query`;
   const data = await googleRequest(url, token, {
     method: 'POST',
-    body: JSON.stringify({
-      startDate: range.startDate,
-      endDate: range.endDate,
-      type: 'web',
-      rowLimit: 1
-    })
+    body: JSON.stringify(searchConsoleRequestBody(range, { rowLimit: 1 }))
   });
   const row = data.rows?.[0] || {};
   return {
@@ -543,23 +582,36 @@ async function searchConsoleReport(website, range, token) {
   };
 }
 
-export async function readSearchConsoleDailyReport(siteUrl, range, token) {
+export async function readSearchConsoleDailyReport(siteUrl, range, token, now = new Date()) {
+  const hourly = range.dataState === 'hourly_all';
+  const queryRange = hourly ? searchConsoleHourlyDateRange(now) : range;
   const url = `${searchConsoleApi}/sites/${encodeURIComponent(siteUrl)}/searchAnalytics/query`;
   const data = await googleRequest(url, token, {
     method: 'POST',
-    body: JSON.stringify({
-      startDate: range.startDate,
-      endDate: range.endDate,
-      type: 'web',
-      dimensions: ['date'],
+    body: JSON.stringify(searchConsoleRequestBody(queryRange, {
+      dataState: hourly ? 'hourly_all' : 'all',
+      dimensions: [hourly ? 'hour' : 'date'],
       rowLimit: 25000
-    })
+    }))
   });
-  return (data.rows || []).map((row) => ({
-    date: row.keys?.[0] || '',
+  const rows = (data.rows || []).map((row) => ({
+    ...(hourly ? { hour: row.keys?.[0] || '' } : { date: row.keys?.[0] || '' }),
     clicks: Number(row.clicks || 0),
-    impressions: Number(row.impressions || 0)
-  })).filter((row) => row.date);
+    impressions: Number(row.impressions || 0),
+    ctr: Number(row.ctr || 0),
+    position: Number(row.position || 0)
+  })).filter((row) => hourly ? row.hour : row.date);
+  if (!hourly) return rows;
+  const timestampedRows = rows
+    .map((row) => ({ ...row, timestamp: Date.parse(row.hour) }))
+    .filter((row) => Number.isFinite(row.timestamp) && row.timestamp <= now.getTime());
+  if (!timestampedRows.length) return [];
+  const latestTimestamp = Math.max(...timestampedRows.map((row) => row.timestamp));
+  const cutoff = latestTimestamp - 24 * 60 * 60 * 1000;
+  return timestampedRows
+    .filter((row) => row.timestamp >= cutoff)
+    .sort((first, second) => first.timestamp - second.timestamp)
+    .map(({ timestamp, ...row }) => row);
 }
 
 export async function inspectGoogleTraffic(website, ranges = trafficDateRange(), { includeAnalyticsOverview = false } = {}) {
@@ -652,6 +704,7 @@ export async function inspectGoogleTraffic(website, ranges = trafficDateRange(),
     analyticsEndDate: analyticsRange.endDate,
     searchConsole: searchConsoleResult.status === 'fulfilled' ? searchConsoleResult.value : null,
     searchConsoleError: searchConsoleResult.status === 'rejected' ? searchConsoleResult.reason.message : '',
+    searchConsoleDataState: searchConsoleRange.dataState === 'hourly_all' ? 'hourly_all' : 'all',
     searchConsoleStartDate: searchConsoleRange.startDate,
     searchConsoleEndDate: searchConsoleRange.endDate
   };

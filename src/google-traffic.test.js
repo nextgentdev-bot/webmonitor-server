@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { analyticsDateRangeError, analyticsTodayRange, isValidSearchConsoleSiteUrl, latestTrafficUpdate, matchAnalyticsProperty, matchSearchConsoleSite, previousTrafficDateRange, readAnalyticsDailyReport, readAnalyticsMetricReport, readAnalyticsTrafficOverview, readRealtimeActiveUsers, readRealtimeActiveUserMinutes, readRealtimeAnalyticsBreakdown, readSearchConsoleDailyReport, searchConsoleDateRange, trafficDateRange, trafficReportRangeErrors } from './google-traffic.js';
+import { analyticsDateRangeError, analyticsTodayRange, isValidSearchConsoleSiteUrl, latestTrafficUpdate, matchAnalyticsProperty, matchSearchConsoleSite, previousTrafficDateRange, readAnalyticsDailyReport, readAnalyticsMetricReport, readAnalyticsTrafficOverview, readRealtimeActiveUsers, readRealtimeActiveUserMinutes, readRealtimeAnalyticsBreakdown, readSearchConsoleDailyReport, searchConsoleDateRange, searchConsoleHourlyDateRange, searchConsoleToday, trafficDateRange, trafficReportRangeErrors } from './google-traffic.js';
 
 test('auto-matches only a single exact GA4 property name', () => {
   const properties = [
@@ -67,26 +67,35 @@ test('uses today for GA4 and keeps the shared today range consistent', () => {
   });
 });
 
-test('uses a three-day reporting buffer for Search Console data', () => {
+test('uses yesterday as the freshest Search Console date and publishes it as latest', () => {
   const now = new Date('2024-03-31T20:00:00.000Z');
   assert.deepEqual(searchConsoleDateRange(now), {
-    startDate: '2024-03-29',
-    endDate: '2024-03-29'
+    startDate: '2024-03-30',
+    endDate: '2024-03-30'
   });
   assert.deepEqual(latestTrafficUpdate({
     analytics: { sessions: 12 },
     analyticsStartDate: '2024-04-01',
     analyticsEndDate: '2024-04-01',
     searchConsole: { clicks: 4 },
-    searchConsoleStartDate: '2024-03-29',
-    searchConsoleEndDate: '2024-03-29'
+    searchConsoleStartDate: '2024-03-30',
+    searchConsoleEndDate: '2024-03-30'
   }, now), {
     'traffic.latest.analytics': { sessions: 12 },
     'traffic.latest.analyticsDate': '2024-04-01',
     'traffic.latest.analyticsUpdatedAt': now,
     'traffic.latest.searchConsole': { clicks: 4 },
-    'traffic.latest.searchConsoleDate': '2024-03-29',
+    'traffic.latest.searchConsoleDate': '2024-03-30',
     'traffic.latest.searchConsoleUpdatedAt': now
+  });
+});
+
+test('uses the Search Console Pacific date independently of the app timezone', () => {
+  const now = new Date('2026-12-02T03:00:00.000Z');
+  assert.equal(searchConsoleToday(now), '2026-12-01');
+  assert.deepEqual(searchConsoleDateRange(now), {
+    startDate: '2026-11-30',
+    endDate: '2026-11-30'
   });
 });
 
@@ -102,16 +111,16 @@ test('validates GA4 and Search Console report ranges independently', () => {
     analyticsStartDate: '2024-03-01',
     analyticsEndDate: '2024-03-31',
     searchConsoleStartDate: '2024-04-01',
-    searchConsoleEndDate: '2024-04-10'
-  }, '2024-04-10'), { analytics: '', searchConsole: '' });
+    searchConsoleEndDate: '2024-04-09'
+  }, '2024-04-10', '2024-04-09'), { analytics: '', searchConsole: '' });
   assert.deepEqual(trafficReportRangeErrors({
     analyticsStartDate: '2024-03-01',
     analyticsEndDate: '2024-03-31',
     searchConsoleStartDate: '2024-04-01',
-    searchConsoleEndDate: '2024-04-11'
-  }, '2024-04-10'), {
+    searchConsoleEndDate: '2024-04-10'
+  }, '2024-04-10', '2024-04-09'), {
     analytics: '',
-    searchConsole: 'End date cannot be after today (2024-04-10).'
+    searchConsole: 'End date cannot be after the latest available day (2024-04-09).'
   });
 });
 
@@ -340,8 +349,8 @@ test('reads Search Console clicks and impressions by date for charting', async (
       ok: true,
       json: async () => ({
         rows: [
-          { keys: ['2026-11-22'], clicks: 140, impressions: 17396 },
-          { keys: ['2026-11-23'], clicks: 152, impressions: 18120 }
+          { keys: ['2026-11-22'], clicks: 140, impressions: 17396, ctr: 0.008, position: 7.6 },
+          { keys: ['2026-11-23'], clicks: 152, impressions: 18120, ctr: 0.0084, position: 7.2 }
         ]
       })
     };
@@ -355,13 +364,64 @@ test('reads Search Console clicks and impressions by date for charting', async (
     assert.deepEqual(requestBody, {
       startDate: '2026-11-22',
       endDate: '2026-11-28',
+      dataState: 'all',
       type: 'web',
       dimensions: ['date'],
       rowLimit: 25000
     });
     assert.deepEqual(rows, [
-      { date: '2026-11-22', clicks: 140, impressions: 17396 },
-      { date: '2026-11-23', clicks: 152, impressions: 18120 }
+      { date: '2026-11-22', clicks: 140, impressions: 17396, ctr: 0.008, position: 7.6 },
+      { date: '2026-11-23', clicks: 152, impressions: 18120, ctr: 0.0084, position: 7.2 }
+    ]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('includes both hourly boundary buckets for the latest 24 hours', async () => {
+  const originalFetch = globalThis.fetch;
+  const now = new Date('2026-12-02T15:30:00.000Z');
+  let requestBody;
+  globalThis.fetch = async (_url, options) => {
+    requestBody = JSON.parse(options.body);
+    return {
+      ok: true,
+      json: async () => ({
+        rows: [
+          { keys: ['2026-11-30T06:00:00-08:00'], clicks: 99, impressions: 990, ctr: 0.1, position: 2 },
+          { keys: ['2026-12-01T03:00:00-08:00'], clicks: 11, impressions: 120, ctr: 0.0917, position: 5 },
+          { keys: ['2026-12-01T04:00:00-08:00'], clicks: 4, impressions: 50, ctr: 0.08, position: 5.5 },
+          { keys: ['2026-12-01T05:00:00-08:00'], clicks: 6, impressions: 70, ctr: 0.0857, position: 5.2 },
+          { keys: ['2026-12-01T10:00:00-08:00'], clicks: 3, impressions: 40, ctr: 0.075, position: 6 },
+          { keys: ['2026-12-02T04:00:00-08:00'], clicks: 5, impressions: 80, ctr: 0.0625, position: 7 },
+          { keys: ['2026-12-02T08:00:00-08:00'], clicks: 7, impressions: 100, ctr: 0.07, position: 5 }
+        ]
+      })
+    };
+  };
+  try {
+    assert.deepEqual(searchConsoleHourlyDateRange(now), {
+      startDate: '2026-12-01',
+      endDate: '2026-12-02'
+    });
+    const rows = await readSearchConsoleDailyReport('https://example.com/', {
+      startDate: '2026-12-01',
+      endDate: '2026-12-02',
+      dataState: 'hourly_all'
+    }, 'access-token', now);
+    assert.deepEqual(requestBody, {
+      startDate: '2026-12-01',
+      endDate: '2026-12-02',
+      dataState: 'hourly_all',
+      type: 'web',
+      dimensions: ['hour'],
+      rowLimit: 25000
+    });
+    assert.deepEqual(rows, [
+      { hour: '2026-12-01T04:00:00-08:00', clicks: 4, impressions: 50, ctr: 0.08, position: 5.5 },
+      { hour: '2026-12-01T05:00:00-08:00', clicks: 6, impressions: 70, ctr: 0.0857, position: 5.2 },
+      { hour: '2026-12-01T10:00:00-08:00', clicks: 3, impressions: 40, ctr: 0.075, position: 6 },
+      { hour: '2026-12-02T04:00:00-08:00', clicks: 5, impressions: 80, ctr: 0.0625, position: 7 }
     ]);
   } finally {
     globalThis.fetch = originalFetch;
