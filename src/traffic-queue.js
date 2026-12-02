@@ -1,6 +1,6 @@
 import { Setting, TrafficRun, TrafficWebsite, Website } from './models.js';
 import { config } from './config.js';
-import { inspectGoogleTraffic, latestTrafficUpdate, trafficDateRange } from './google-traffic.js';
+import { inspectGoogleTraffic, latestTrafficUpdate, searchConsoleDateRange, trafficDateRange } from './google-traffic.js';
 
 export async function migrateLegacyTrafficWebsites() {
   const migrationKey = 'trafficWebsiteCollectionMigrationV1';
@@ -70,7 +70,7 @@ export async function enqueueTrafficRun(now = new Date(), customRanges = null) {
 
   const defaultRange = trafficDateRange(now);
   const analyticsRange = customRanges?.analyticsRange || defaultRange;
-  const searchConsoleRange = customRanges?.searchConsoleRange || defaultRange;
+  const searchConsoleRange = customRanges?.searchConsoleRange || searchConsoleDateRange(now);
   const run = await TrafficRun.create({
     status: 'running',
     runType: customRanges ? 'manual' : 'daily',

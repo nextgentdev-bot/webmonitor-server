@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { analyticsDateRangeError, analyticsTodayRange, isValidSearchConsoleSiteUrl, matchAnalyticsProperty, matchSearchConsoleSite, previousTrafficDateRange, readAnalyticsTrafficOverview, readRealtimeActiveUsers, readSearchConsoleDailyReport, trafficDateRange, trafficReportRangeErrors } from './google-traffic.js';
+import { analyticsDateRangeError, analyticsTodayRange, isValidSearchConsoleSiteUrl, latestTrafficUpdate, matchAnalyticsProperty, matchSearchConsoleSite, previousTrafficDateRange, readAnalyticsDailyReport, readAnalyticsMetricReport, readAnalyticsTrafficOverview, readRealtimeActiveUsers, readRealtimeAnalyticsBreakdown, readSearchConsoleDailyReport, searchConsoleDateRange, trafficDateRange, trafficReportRangeErrors } from './google-traffic.js';
 
 test('auto-matches only a single exact GA4 property name', () => {
   const properties = [
@@ -23,6 +23,18 @@ test('matches Search Console URL-prefix and domain properties to website hosts',
   assert.equal(matchSearchConsoleSite('https://shop.example.com/products', sites), 'https://shop.example.com/');
   assert.equal(matchSearchConsoleSite('https://www.example.com/', sites), 'sc-domain:example.com');
   assert.equal(matchSearchConsoleSite('https://outside.test/', sites), '');
+});
+
+test('does not auto-match Search Console URL-prefix properties outside their protocol, host, or path', () => {
+  const sites = [
+    { siteUrl: 'https://example.com/blog/' },
+    { siteUrl: 'http://example.com/' },
+    { siteUrl: 'https://example.com/' }
+  ];
+  assert.equal(matchSearchConsoleSite('https://example.com/', sites), 'https://example.com/');
+  assert.equal(matchSearchConsoleSite('https://example.com/blog/article', sites), 'https://example.com/blog/');
+  assert.equal(matchSearchConsoleSite('https://shop.example.com/', sites), '');
+  assert.equal(matchSearchConsoleSite('http://example.com/', sites), 'http://example.com/');
 });
 
 test('uses the configured local calendar date for GA4 and Search Console reports', () => {
@@ -52,6 +64,29 @@ test('uses today for GA4 and keeps the shared today range consistent', () => {
   assert.deepEqual(trafficDateRange(new Date('2024-03-31T12:00:00.000Z')), {
     startDate: '2024-03-31',
     endDate: '2024-03-31'
+  });
+});
+
+test('uses a three-day reporting buffer for Search Console data', () => {
+  const now = new Date('2024-03-31T20:00:00.000Z');
+  assert.deepEqual(searchConsoleDateRange(now), {
+    startDate: '2024-03-29',
+    endDate: '2024-03-29'
+  });
+  assert.deepEqual(latestTrafficUpdate({
+    analytics: { sessions: 12 },
+    analyticsStartDate: '2024-04-01',
+    analyticsEndDate: '2024-04-01',
+    searchConsole: { clicks: 4 },
+    searchConsoleStartDate: '2024-03-29',
+    searchConsoleEndDate: '2024-03-29'
+  }, now), {
+    'traffic.latest.analytics': { sessions: 12 },
+    'traffic.latest.analyticsDate': '2024-04-01',
+    'traffic.latest.analyticsUpdatedAt': now,
+    'traffic.latest.searchConsole': { clicks: 4 },
+    'traffic.latest.searchConsoleDate': '2024-03-29',
+    'traffic.latest.searchConsoleUpdatedAt': now
   });
 });
 
@@ -106,6 +141,127 @@ test('reads GA4 realtime active users for the selected property', async () => {
     assert.equal(await readRealtimeActiveUsers('property/123', 'access-token'), 3);
     assert.equal(requestUrl, 'https://analyticsdata.googleapis.com/v1beta/properties/property%2F123:runRealtimeReport');
     assert.deepEqual(requestBody, { metrics: [{ name: 'activeUsers' }] });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('reads GA4 home metrics for the selected date range', async () => {
+  const originalFetch = globalThis.fetch;
+  let requestBody;
+  globalThis.fetch = async (_url, options) => {
+    requestBody = JSON.parse(options.body);
+    return {
+      ok: true,
+      json: async () => ({
+        rows: [{
+          metricValues: [
+            { value: '957' },
+            { value: '4200' },
+            { value: '0' },
+            { value: '700' },
+            { value: '0.5' },
+            { value: '1800' },
+            { value: '1200' },
+            { value: '800' },
+            { value: '300' },
+            { value: '1400' }
+          ]
+        }]
+      })
+    };
+  };
+  try {
+    const report = await readAnalyticsMetricReport('562080584', {
+      startDate: '2026-11-25',
+      endDate: '2026-12-01'
+    }, 'access-token');
+    assert.deepEqual(report, {
+      activeUsers: 957,
+      eventCount: 4200,
+      keyEvents: 0,
+      engagedSessions: 700,
+      engagementRate: 0.5,
+      averageEngagementTimePerActiveUser: 1800 / 957,
+      sessions: 1200,
+      users: 800,
+      newUsers: 300,
+      pageViews: 1400
+    });
+    assert.deepEqual(requestBody.dateRanges, [{ startDate: '2026-11-25', endDate: '2026-12-01' }]);
+    assert.deepEqual(requestBody.metrics.map(({ name }) => name), [
+      'activeUsers',
+      'eventCount',
+      'keyEvents',
+      'engagedSessions',
+      'engagementRate',
+      'userEngagementDuration',
+      'sessions',
+      'totalUsers',
+      'newUsers',
+      'screenPageViews'
+    ]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('reads GA4 chart metrics by day', async () => {
+  const originalFetch = globalThis.fetch;
+  let requestBody;
+  globalThis.fetch = async (_url, options) => {
+    requestBody = JSON.parse(options.body);
+    return {
+      ok: true,
+      json: async () => ({
+        rows: [
+          { dimensionValues: [{ value: '20261201' }], metricValues: [{ value: '88' }, { value: '120' }, { value: '4' }, { value: '95' }] },
+          { dimensionValues: [{ value: '20261202' }], metricValues: [{ value: '95' }, { value: '160' }, { value: '6' }, { value: '110' }] }
+        ]
+      })
+    };
+  };
+  try {
+    assert.deepEqual(await readAnalyticsDailyReport('562080584', {
+      startDate: '2026-12-01',
+      endDate: '2026-12-02'
+    }, 'access-token'), [
+      { date: '2026-12-01', activeUsers: 88, eventCount: 120, keyEvents: 4, pageViews: 95 },
+      { date: '2026-12-02', activeUsers: 95, eventCount: 160, keyEvents: 6, pageViews: 110 }
+    ]);
+    assert.deepEqual(requestBody.dimensions, [{ name: 'date' }]);
+    assert.deepEqual(requestBody.metrics.map(({ name }) => name), ['activeUsers', 'eventCount', 'keyEvents', 'screenPageViews']);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('reads GA4 realtime minute and country breakdowns for the last 30 minutes', async () => {
+  const originalFetch = globalThis.fetch;
+  const requestBodies = [];
+  globalThis.fetch = async (_url, options) => {
+    const body = JSON.parse(options.body);
+    requestBodies.push(body);
+    const dimension = body.dimensions[0].name;
+    return {
+      ok: true,
+      json: async () => ({
+        rows: dimension === 'minutesAgo'
+          ? [
+            { dimensionValues: [{ value: '0' }], metricValues: [{ value: '2' }] },
+            { dimensionValues: [{ value: '29' }], metricValues: [{ value: '1' }] }
+          ]
+          : [{ dimensionValues: [{ value: 'Australia' }], metricValues: [{ value: '1' }] }]
+      })
+    };
+  };
+  try {
+    const report = await readRealtimeAnalyticsBreakdown('562080584', 'access-token');
+    assert.deepEqual(requestBodies[0].minuteRanges, [{ startMinutesAgo: 29, endMinutesAgo: 0 }]);
+    assert.equal(report.minutes.length, 30);
+    assert.deepEqual(report.minutes[0], { minutesAgo: 29, activeUsers: 1 });
+    assert.deepEqual(report.minutes[29], { minutesAgo: 0, activeUsers: 2 });
+    assert.deepEqual(report.countries, [{ name: 'Australia', activeUsers: 1 }]);
   } finally {
     globalThis.fetch = originalFetch;
   }

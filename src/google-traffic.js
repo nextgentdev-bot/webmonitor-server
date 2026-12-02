@@ -88,16 +88,47 @@ export function matchAnalyticsProperty(website, properties) {
 }
 
 export function matchSearchConsoleSite(websiteUrl, sites) {
-  const host = websiteHostname(websiteUrl);
-  if (!host) return '';
+  let website;
+  try {
+    website = new URL(websiteUrl);
+  } catch {
+    return '';
+  }
+  const host = website.hostname.toLowerCase().replace(/^www\./, '');
   const matches = sites.map((site) => {
-    const siteHost = searchConsoleHostname(site.siteUrl);
-    if (!siteHost || !(host === siteHost || host.endsWith(`.${siteHost}`))) return null;
-    const exact = host === siteHost;
-    const prefix = site.siteUrl.startsWith('sc-domain:') ? 0 : 1;
-    return { site, score: (exact ? 10000 : 0) + siteHost.length + prefix };
-  }).filter(Boolean).sort((a, b) => b.score - a.score);
-  if (!matches.length || (matches[1] && matches[0].score === matches[1].score)) return '';
+    if (site.siteUrl.startsWith('sc-domain:')) {
+      const siteHost = searchConsoleHostname(site.siteUrl);
+      if (!siteHost || !(host === siteHost || host.endsWith(`.${siteHost}`))) return null;
+      return {
+        site,
+        score: [host === siteHost ? 1 : 0, siteHost.length, 0]
+      };
+    }
+
+    let propertyUrl;
+    try {
+      propertyUrl = new URL(site.siteUrl);
+    } catch {
+      return null;
+    }
+    const propertyHost = propertyUrl.hostname.toLowerCase().replace(/^www\./, '');
+    const propertyPath = propertyUrl.pathname.replace(/\/+$/, '') || '/';
+    const websitePath = website.pathname.replace(/\/+$/, '') || '/';
+    const pathMatches = propertyPath === '/'
+      || websitePath === propertyPath
+      || websitePath.startsWith(`${propertyPath}/`);
+    if (website.protocol !== propertyUrl.protocol || host !== propertyHost || !pathMatches) return null;
+    return {
+      site,
+      score: [1, propertyHost.length, propertyPath.length]
+    };
+  }).filter(Boolean).sort((a, b) => {
+    for (let index = 0; index < a.score.length; index += 1) {
+      if (a.score[index] !== b.score[index]) return b.score[index] - a.score[index];
+    }
+    return 0;
+  });
+  if (!matches.length || (matches[1] && matches[0].score.every((score, index) => score === matches[1].score[index]))) return '';
   return matches[0].site.siteUrl;
 }
 
@@ -163,20 +194,27 @@ export function trafficDateRange(now = new Date(), timeZone = config.defaultTime
   return { startDate: date, endDate: date };
 }
 
+export function searchConsoleDateRange(now = new Date(), timeZone = config.defaultTimezone) {
+  const date = new Date(`${localDate(now, timeZone)}T00:00:00.000Z`);
+  date.setUTCDate(date.getUTCDate() - 3);
+  const latestDate = date.toISOString().slice(0, 10);
+  return { startDate: latestDate, endDate: latestDate };
+}
+
 export function latestTrafficUpdate(result, now = new Date()) {
   const today = trafficDateRange(now).endDate;
-  const date = new Date(`${today}T00:00:00.000Z`);
-  date.setUTCDate(date.getUTCDate() - 1);
-  const yesterday = date.toISOString().slice(0, 10);
+  const latestSearchConsoleDate = searchConsoleDateRange(now).endDate;
   const update = {};
   if (result?.analytics && result.analyticsStartDate === today && result.analyticsEndDate === today) {
     update['traffic.latest.analytics'] = result.analytics;
     update['traffic.latest.analyticsDate'] = today;
     update['traffic.latest.analyticsUpdatedAt'] = now;
   }
-  if (result?.searchConsole && result.searchConsoleStartDate === yesterday && result.searchConsoleEndDate === yesterday) {
+  if (result?.searchConsole
+    && result.searchConsoleStartDate === latestSearchConsoleDate
+    && result.searchConsoleEndDate === latestSearchConsoleDate) {
     update['traffic.latest.searchConsole'] = result.searchConsole;
-    update['traffic.latest.searchConsoleDate'] = yesterday;
+    update['traffic.latest.searchConsoleDate'] = latestSearchConsoleDate;
     update['traffic.latest.searchConsoleUpdatedAt'] = now;
   }
   return update;
@@ -240,13 +278,19 @@ export function previousTrafficDateRange(range) {
   };
 }
 
-async function analyticsMetricReport(propertyId, range, token) {
+export async function readAnalyticsMetricReport(propertyId, range, token) {
   const url = `${analyticsDataApi}/properties/${encodeURIComponent(propertyId)}:runReport`;
   const data = await googleRequest(url, token, {
     method: 'POST',
     body: JSON.stringify({
       dateRanges: [{ startDate: range.startDate, endDate: range.endDate }],
       metrics: [
+        { name: 'activeUsers' },
+        { name: 'eventCount' },
+        { name: 'keyEvents' },
+        { name: 'engagedSessions' },
+        { name: 'engagementRate' },
+        { name: 'userEngagementDuration' },
         { name: 'sessions' },
         { name: 'totalUsers' },
         { name: 'newUsers' },
@@ -255,12 +299,50 @@ async function analyticsMetricReport(propertyId, range, token) {
     })
   });
   const values = data.rows?.[0]?.metricValues || [];
+  const activeUsers = Number(values[0]?.value || 0);
   return {
-    sessions: Number(values[0]?.value || 0),
-    users: Number(values[1]?.value || 0),
-    newUsers: Number(values[2]?.value || 0),
-    pageViews: Number(values[3]?.value || 0)
+    activeUsers,
+    eventCount: Number(values[1]?.value || 0),
+    keyEvents: Number(values[2]?.value || 0),
+    engagedSessions: Number(values[3]?.value || 0),
+    engagementRate: Number(values[4]?.value || 0),
+    averageEngagementTimePerActiveUser: activeUsers
+      ? Number(values[5]?.value || 0) / activeUsers
+      : 0,
+    sessions: Number(values[6]?.value || 0),
+    users: Number(values[7]?.value || 0),
+    newUsers: Number(values[8]?.value || 0),
+    pageViews: Number(values[9]?.value || 0)
   };
+}
+
+export async function readAnalyticsDailyReport(propertyId, range, token) {
+  const url = `${analyticsDataApi}/properties/${encodeURIComponent(propertyId)}:runReport`;
+  const data = await googleRequest(url, token, {
+    method: 'POST',
+    body: JSON.stringify({
+      dateRanges: [{ startDate: range.startDate, endDate: range.endDate }],
+      dimensions: [{ name: 'date' }],
+      metrics: [
+        { name: 'activeUsers' },
+        { name: 'eventCount' },
+        { name: 'keyEvents' },
+        { name: 'screenPageViews' }
+      ],
+      orderBys: [{ dimension: { dimensionName: 'date' } }],
+      limit: '10000'
+    })
+  });
+  return (data.rows || []).map((row) => {
+    const value = row.dimensionValues?.[0]?.value || '';
+    return {
+      date: value.length === 8 ? `${value.slice(0, 4)}-${value.slice(4, 6)}-${value.slice(6)}` : value,
+      activeUsers: Number(row.metricValues?.[0]?.value || 0),
+      eventCount: Number(row.metricValues?.[1]?.value || 0),
+      keyEvents: Number(row.metricValues?.[2]?.value || 0),
+      pageViews: Number(row.metricValues?.[3]?.value || 0)
+    };
+  }).filter((row) => row.date);
 }
 
 export async function readAnalyticsTrafficOverview(propertyId, range, token) {
@@ -318,16 +400,18 @@ export async function readAnalyticsTrafficOverview(propertyId, range, token) {
 }
 
 async function analyticsReport(website, range, token) {
-  const report = await analyticsMetricReport(website.traffic.analyticsPropertyId, range, token);
-  let activeUsers = null;
+  const report = await readAnalyticsMetricReport(website.traffic.analyticsPropertyId, range, token);
+  let realtimeActiveUsers = null;
+  let realtimeError = '';
   try {
-    activeUsers = await readRealtimeActiveUsers(website.traffic.analyticsPropertyId, token);
-  } catch {
-    activeUsers = null;
+    realtimeActiveUsers = await readRealtimeActiveUsers(website.traffic.analyticsPropertyId, token);
+  } catch (error) {
+    realtimeError = error.message;
   }
   return {
     ...report,
-    activeUsers
+    realtimeActiveUsers,
+    realtimeError
   };
 }
 
@@ -339,7 +423,7 @@ export async function inspectGoogleAnalyticsReports(websites, range) {
     const batch = propertyIds.slice(index, index + 5);
     const results = await Promise.all(batch.map(async (propertyId) => {
       try {
-        return { propertyId, analytics: await analyticsMetricReport(propertyId, range, token), error: '' };
+        return { propertyId, analytics: await readAnalyticsMetricReport(propertyId, range, token), error: '' };
       } catch (error) {
         return { propertyId, analytics: null, error: error.message };
       }
@@ -360,6 +444,44 @@ export async function readRealtimeActiveUsers(propertyId, token) {
   });
   const values = data.rows?.[0]?.metricValues || [];
   return Number(values[0]?.value || 0);
+}
+
+export async function readRealtimeAnalyticsBreakdown(propertyId, token) {
+  const url = `${analyticsDataApi}/properties/${encodeURIComponent(propertyId)}:runRealtimeReport`;
+  const [minutesData, countriesData] = await Promise.all([
+    googleRequest(url, token, {
+      method: 'POST',
+      body: JSON.stringify({
+        minuteRanges: [{ startMinutesAgo: 29, endMinutesAgo: 0 }],
+        dimensions: [{ name: 'minutesAgo' }],
+        metrics: [{ name: 'activeUsers' }],
+        limit: '30'
+      })
+    }),
+    googleRequest(url, token, {
+      method: 'POST',
+      body: JSON.stringify({
+        dimensions: [{ name: 'country' }],
+        metrics: [{ name: 'activeUsers' }],
+        orderBys: [{ metric: { metricName: 'activeUsers' }, desc: true }],
+        limit: '5'
+      })
+    })
+  ]);
+  const usersByMinute = new Map((minutesData.rows || []).map((row) => [
+    Number(row.dimensionValues?.[0]?.value),
+    Number(row.metricValues?.[0]?.value || 0)
+  ]));
+  return {
+    minutes: Array.from({ length: 30 }, (_, index) => {
+      const minutesAgo = 29 - index;
+      return { minutesAgo, activeUsers: usersByMinute.get(minutesAgo) || 0 };
+    }),
+    countries: (countriesData.rows || []).map((row) => ({
+      name: row.dimensionValues?.[0]?.value || '',
+      activeUsers: Number(row.metricValues?.[0]?.value || 0)
+    }))
+  };
 }
 
 export async function refreshGoogleRealtimeUsers(websites) {
@@ -442,18 +564,33 @@ export async function inspectGoogleTraffic(website, ranges = trafficDateRange(),
   let analyticsOverviewError = '';
   let analyticsComparison = null;
   let analyticsComparisonError = '';
+  let analyticsDaily = null;
+  let analyticsDailyError = '';
+  let analyticsComparisonDaily = null;
+  let analyticsComparisonDailyError = '';
+  let analyticsRealtime = null;
+  let analyticsRealtimeError = '';
   let searchConsoleDaily = null;
   let searchConsoleOverviewError = '';
   if (includeAnalyticsOverview) {
     const hasAnalyticsProperty = Boolean(website.traffic?.analyticsPropertyId);
     const hasSearchConsoleProperty = Boolean(website.traffic?.searchConsoleSiteUrl);
     const comparisonRange = hasAnalyticsProperty ? previousTrafficDateRange(analyticsRange) : null;
-    const [overviewResult, comparisonResult, searchConsoleDailyResult] = await Promise.allSettled([
+    const [overviewResult, comparisonResult, dailyResult, comparisonDailyResult, realtimeResult, searchConsoleDailyResult] = await Promise.allSettled([
       hasAnalyticsProperty
         ? readAnalyticsTrafficOverview(website.traffic.analyticsPropertyId, analyticsRange, token)
         : Promise.resolve(null),
       hasAnalyticsProperty
-        ? analyticsMetricReport(website.traffic.analyticsPropertyId, comparisonRange, token)
+        ? readAnalyticsMetricReport(website.traffic.analyticsPropertyId, comparisonRange, token)
+        : Promise.resolve(null),
+      hasAnalyticsProperty
+        ? readAnalyticsDailyReport(website.traffic.analyticsPropertyId, analyticsRange, token)
+        : Promise.resolve(null),
+      hasAnalyticsProperty
+        ? readAnalyticsDailyReport(website.traffic.analyticsPropertyId, comparisonRange, token)
+        : Promise.resolve(null),
+      hasAnalyticsProperty
+        ? readRealtimeAnalyticsBreakdown(website.traffic.analyticsPropertyId, token)
         : Promise.resolve(null),
       hasSearchConsoleProperty
         ? readSearchConsoleDailyReport(website.traffic.searchConsoleSiteUrl, searchConsoleRange, token)
@@ -464,6 +601,12 @@ export async function inspectGoogleTraffic(website, ranges = trafficDateRange(),
       else analyticsOverviewError = overviewResult.reason.message;
       if (comparisonResult.status === 'fulfilled') analyticsComparison = comparisonResult.value;
       else analyticsComparisonError = comparisonResult.reason.message;
+      if (dailyResult.status === 'fulfilled') analyticsDaily = dailyResult.value;
+      else analyticsDailyError = dailyResult.reason.message;
+      if (comparisonDailyResult.status === 'fulfilled') analyticsComparisonDaily = comparisonDailyResult.value;
+      else analyticsComparisonDailyError = comparisonDailyResult.reason.message;
+      if (realtimeResult.status === 'fulfilled') analyticsRealtime = realtimeResult.value;
+      else analyticsRealtimeError = realtimeResult.reason.message;
     }
     if (hasSearchConsoleProperty) {
       if (searchConsoleDailyResult.status === 'fulfilled') searchConsoleDaily = searchConsoleDailyResult.value;
@@ -475,6 +618,12 @@ export async function inspectGoogleTraffic(website, ranges = trafficDateRange(),
     analyticsError: analyticsResult.status === 'rejected' ? analyticsResult.reason.message : '',
     analyticsOverview,
     analyticsOverviewError,
+    analyticsDaily,
+    analyticsDailyError,
+    analyticsComparisonDaily,
+    analyticsComparisonDailyError,
+    analyticsRealtime,
+    analyticsRealtimeError,
     searchConsoleDaily,
     searchConsoleOverviewError,
     analyticsComparison,

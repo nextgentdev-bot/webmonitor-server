@@ -120,7 +120,8 @@ test('queues at most one automatic Traffic Check per local date', async (t) => {
   assert.deepEqual(existingRunFilter.$or, [{ runType: 'daily' }, { runType: { $exists: false } }]);
   assert.equal(runInput.runType, 'daily');
   assert.equal(runInput.analyticsStartDate, '2024-04-01');
-  assert.equal(runInput.searchConsoleStartDate, '2024-04-01');
+  assert.equal(runInput.searchConsoleStartDate, '2024-03-29');
+  assert.equal(runInput.searchConsoleEndDate, '2024-03-29');
 });
 
 test('claims a bulk traffic check with independent source date ranges', async (t) => {
