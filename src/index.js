@@ -481,6 +481,8 @@ app.patch('/api/traffic/sites/:id', async (req, res, next) => {
 			if (propertyId && !/^\d+$/.test(propertyId)) return res.status(400).json({ error: 'Choose a valid GA4 property.' });
 			update['traffic.analyticsPropertyId'] = propertyId;
 			update['traffic.realtimeActiveUsers'] = null;
+			update['traffic.realtimeMinutes'] = [];
+			update['traffic.realtimeCountries'] = [];
 			update['traffic.realtimeUpdatedAt'] = null;
 			update['traffic.realtimeError'] = '';
 		}

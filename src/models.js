@@ -29,6 +29,8 @@ const trafficFields = () => ({
   analyticsStartDate: { type: String, default: '' },
   analyticsEndDate: { type: String, default: '' },
   realtimeActiveUsers: { type: Number, default: null },
+  realtimeMinutes: { type: [{ minutesAgo: Number, activeUsers: Number }], default: [] },
+  realtimeCountries: { type: [{ name: String, activeUsers: Number }], default: [] },
   realtimeUpdatedAt: { type: Date, default: null },
   realtimeError: { type: String, default: '' },
   searchConsole: { type: mongoose.Schema.Types.Mixed, default: null },

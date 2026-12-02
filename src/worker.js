@@ -154,13 +154,15 @@ async function main() {
 			if (!websites.length) return;
 			const results = await refreshGoogleRealtimeUsers(websites);
 			const refreshedAt = new Date();
-			await TrafficWebsite.bulkWrite(results.map(({ websiteId, activeUsers, error }) => ({
+			await TrafficWebsite.bulkWrite(results.map(({ websiteId, activeUsers, minutes, countries, error }) => ({
 				updateOne: {
 					filter: { _id: websiteId },
 					update: { $set: error
 						? { 'traffic.realtimeError': error }
 						: {
 							'traffic.realtimeActiveUsers': activeUsers,
+							'traffic.realtimeMinutes': minutes,
+							'traffic.realtimeCountries': countries,
 							'traffic.realtimeUpdatedAt': refreshedAt,
 							'traffic.realtimeError': ''
 						}
@@ -186,7 +188,7 @@ async function main() {
 		}
 	};
 	refreshRealtimeTraffic();
-	const realtimeTraffic = setInterval(refreshRealtimeTraffic, 10 * 60 * 1000);
+	const realtimeTraffic = setInterval(refreshRealtimeTraffic, 60 * 1000);
 	// Results go to the sheet in batches and are retried until they are written, so a busy or unreachable Google API never drops an update.
 	const sheetSync = setInterval(() => {
 		syncPendingSheetRows().then((result) => {

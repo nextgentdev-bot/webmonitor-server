@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { analyticsDateRangeError, analyticsTodayRange, isValidSearchConsoleSiteUrl, latestTrafficUpdate, matchAnalyticsProperty, matchSearchConsoleSite, previousTrafficDateRange, readAnalyticsDailyReport, readAnalyticsMetricReport, readAnalyticsTrafficOverview, readRealtimeActiveUsers, readRealtimeAnalyticsBreakdown, readSearchConsoleDailyReport, searchConsoleDateRange, trafficDateRange, trafficReportRangeErrors } from './google-traffic.js';
+import { analyticsDateRangeError, analyticsTodayRange, isValidSearchConsoleSiteUrl, latestTrafficUpdate, matchAnalyticsProperty, matchSearchConsoleSite, previousTrafficDateRange, readAnalyticsDailyReport, readAnalyticsMetricReport, readAnalyticsTrafficOverview, readRealtimeActiveUsers, readRealtimeActiveUserMinutes, readRealtimeAnalyticsBreakdown, readSearchConsoleDailyReport, searchConsoleDateRange, trafficDateRange, trafficReportRangeErrors } from './google-traffic.js';
 
 test('auto-matches only a single exact GA4 property name', () => {
   const properties = [
@@ -141,6 +141,38 @@ test('reads GA4 realtime active users for the selected property', async () => {
     assert.equal(await readRealtimeActiveUsers('property/123', 'access-token'), 3);
     assert.equal(requestUrl, 'https://analyticsdata.googleapis.com/v1beta/properties/property%2F123:runRealtimeReport');
     assert.deepEqual(requestBody, { metrics: [{ name: 'activeUsers' }] });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('reads the latest GA4 active-user count for each minute in the realtime window', async () => {
+  const originalFetch = globalThis.fetch;
+  let requestBody;
+  globalThis.fetch = async (_url, options) => {
+    requestBody = JSON.parse(options.body);
+    return {
+      ok: true,
+      json: async () => ({
+        rows: [
+          { dimensionValues: [{ value: '0' }], metricValues: [{ value: '3' }] },
+          { dimensionValues: [{ value: '29' }], metricValues: [{ value: '1' }] }
+        ]
+      })
+    };
+  };
+  try {
+    const minutes = await readRealtimeActiveUserMinutes('property/123', 'access-token');
+    assert.deepEqual(requestBody, {
+      minuteRanges: [{ startMinutesAgo: 29, endMinutesAgo: 0 }],
+      dimensions: [{ name: 'minutesAgo' }],
+      metrics: [{ name: 'activeUsers' }],
+      limit: '30'
+    });
+    assert.equal(minutes.length, 30);
+    assert.deepEqual(minutes[0], { minutesAgo: 29, activeUsers: 1 });
+    assert.deepEqual(minutes[1], { minutesAgo: 28, activeUsers: 0 });
+    assert.deepEqual(minutes[29], { minutesAgo: 0, activeUsers: 3 });
   } finally {
     globalThis.fetch = originalFetch;
   }

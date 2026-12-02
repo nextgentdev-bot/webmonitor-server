@@ -446,18 +446,35 @@ export async function readRealtimeActiveUsers(propertyId, token) {
   return Number(values[0]?.value || 0);
 }
 
+function realtimeActiveUsersByMinute(rows) {
+  const usersByMinute = new Map((rows || []).map((row) => [
+    Number(row.dimensionValues?.[0]?.value),
+    Number(row.metricValues?.[0]?.value || 0)
+  ]));
+  return Array.from({ length: 30 }, (_, index) => {
+    const minutesAgo = 29 - index;
+    return { minutesAgo, activeUsers: usersByMinute.get(minutesAgo) || 0 };
+  });
+}
+
+export async function readRealtimeActiveUserMinutes(propertyId, token) {
+  const url = `${analyticsDataApi}/properties/${encodeURIComponent(propertyId)}:runRealtimeReport`;
+  const data = await googleRequest(url, token, {
+    method: 'POST',
+    body: JSON.stringify({
+      minuteRanges: [{ startMinutesAgo: 29, endMinutesAgo: 0 }],
+      dimensions: [{ name: 'minutesAgo' }],
+      metrics: [{ name: 'activeUsers' }],
+      limit: '30'
+    })
+  });
+  return realtimeActiveUsersByMinute(data.rows);
+}
+
 export async function readRealtimeAnalyticsBreakdown(propertyId, token) {
   const url = `${analyticsDataApi}/properties/${encodeURIComponent(propertyId)}:runRealtimeReport`;
-  const [minutesData, countriesData] = await Promise.all([
-    googleRequest(url, token, {
-      method: 'POST',
-      body: JSON.stringify({
-        minuteRanges: [{ startMinutesAgo: 29, endMinutesAgo: 0 }],
-        dimensions: [{ name: 'minutesAgo' }],
-        metrics: [{ name: 'activeUsers' }],
-        limit: '30'
-      })
-    }),
+  const [minutes, countriesData] = await Promise.all([
+    readRealtimeActiveUserMinutes(propertyId, token),
     googleRequest(url, token, {
       method: 'POST',
       body: JSON.stringify({
@@ -468,15 +485,8 @@ export async function readRealtimeAnalyticsBreakdown(propertyId, token) {
       })
     })
   ]);
-  const usersByMinute = new Map((minutesData.rows || []).map((row) => [
-    Number(row.dimensionValues?.[0]?.value),
-    Number(row.metricValues?.[0]?.value || 0)
-  ]));
   return {
-    minutes: Array.from({ length: 30 }, (_, index) => {
-      const minutesAgo = 29 - index;
-      return { minutesAgo, activeUsers: usersByMinute.get(minutesAgo) || 0 };
-    }),
+    minutes,
     countries: (countriesData.rows || []).map((row) => ({
       name: row.dimensionValues?.[0]?.value || '',
       activeUsers: Number(row.metricValues?.[0]?.value || 0)
@@ -494,7 +504,11 @@ export async function refreshGoogleRealtimeUsers(websites) {
     const batch = propertyIds.slice(index, index + 5);
     const results = await Promise.all(batch.map(async (propertyId) => {
       try {
-        return { propertyId, activeUsers: await readRealtimeActiveUsers(propertyId, token), error: '' };
+        const [activeUsers, breakdown] = await Promise.all([
+          readRealtimeActiveUsers(propertyId, token),
+          readRealtimeAnalyticsBreakdown(propertyId, token)
+        ]);
+        return { propertyId, activeUsers, ...breakdown, error: '' };
       } catch (error) {
         return { propertyId, activeUsers: null, error: error.message };
       }
