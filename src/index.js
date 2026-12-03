@@ -13,7 +13,7 @@ import { cancelTrafficRun, deleteTrafficWebsites, enqueueTrafficRun, migrateLega
 import { analyticsDateRangeError, discoverGoogleTrafficProperties, inspectGoogleAnalyticsReports, inspectGoogleTraffic, isValidSearchConsoleSiteUrl, latestTrafficUpdate, matchAnalyticsProperty, matchSearchConsoleSite, searchConsoleToday, trafficDateRange, trafficReportRangeErrors } from './google-traffic.js';
 import { buildCheckPauseUpdate } from './check-options.js';
 import { countHealthyWebsites, countOpenPriorityChecks, latestCheckPerWebsite, nameFromUrl, normalizeUrl, parseBulkText, summarizeWebsiteProgress, toCsv } from './utils.js';
-import { createGoogleAuthorizationUrl, createResultsSheet, disableGoogleSheetSync, exchangeGoogleAuthorizationCode, googleSheetsStatus, pendingSheetRowCount, syncPendingSheetRows } from './google-sheets.js';
+import { createGoogleAuthorizationUrl, createResultsSheet, disableGoogleSheetSync, exchangeGoogleAuthorizationCode, googleSheetsStatus, pendingSheetRowCount, syncDomainHostingToSheet, syncPendingSheetRows, syncTrafficReportToSheet } from './google-sheets.js';
 
 const app = express(); const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } });
 app.use(cors({ origin: config.clientOrigin })); app.use(express.json({ limit: '2mb' }));
@@ -136,12 +136,21 @@ app.get('/api/google-sheets/oauth/url', (req, res, next) => {
 });
 app.post('/api/google-sheets/create', async (req, res, next) => {
 	try {
-		await ensureWebsiteOrder();
-		const websites = await Website.find().sort({ sortOrder: 1, _id: 1 }).limit(config.maxWebsites).populate('lastCheck').lean();
-		if (!websites.length) return res.status(400).json({ error: 'Add at least one website before creating a results sheet.' });
-		const created = await createResultsSheet(websites, req.body);
-		// The whole sheet was just written from the latest results, so nothing is waiting to be synced.
-		await Website.updateMany({ lastCheck: { $ne: null } }, [{ $set: { sheetSyncedCheck: '$lastCheck' } }]);
+		const scope = req.body?.scope === 'traffic' ? 'traffic' : 'site';
+		let websites;
+		if (scope === 'traffic') {
+			await migrateLegacyTrafficWebsites();
+			websites = await TrafficWebsite.find().sort({ sortOrder: 1, _id: 1 }).limit(config.maxWebsites).lean();
+		} else {
+			await ensureWebsiteOrder();
+			websites = await Website.find().sort({ sortOrder: 1, _id: 1 }).limit(config.maxWebsites).populate('lastCheck').lean();
+			if (!websites.length) return res.status(400).json({ error: 'Add at least one website before creating a results sheet.' });
+		}
+		const created = await createResultsSheet(websites, { ...req.body, scope });
+		if (scope === 'site') {
+			// The website check rows were written from the latest results, so nothing is waiting to be synced.
+			await Website.updateMany({ lastCheck: { $ne: null } }, [{ $set: { sheetSyncedCheck: '$lastCheck' } }]);
+		}
 		res.status(201).json(created);
 	} catch (error) { next(error); }
 });
@@ -151,9 +160,9 @@ app.post('/api/google-sheets/sync-now', async (_req, res, next) => {
 		res.json({ ...result, pending: await pendingSheetRowCount() });
 	} catch (error) { next(error); }
 });
-app.delete('/api/google-sheets/sync', async (_req, res, next) => {
+app.delete('/api/google-sheets/sync', async (req, res, next) => {
 	try {
-		await disableGoogleSheetSync();
+		await disableGoogleSheetSync(req.body?.scope === 'traffic' ? 'traffic' : 'site');
 		res.json({ ok: true });
 	} catch (error) { next(error); }
 });
@@ -470,7 +479,21 @@ app.post('/api/traffic/sites/:id/report', async (req, res, next) => {
 			'traffic.customReport': report,
 			...latestTrafficUpdate(report)
 		} });
-		res.json({ websiteId: String(website._id), reportRanges, ...report });
+		let trafficSpreadsheetUrl = '';
+		let sheetSyncError = '';
+		try {
+			trafficSpreadsheetUrl = await syncTrafficReportToSheet(website, report) || '';
+		} catch (error) {
+			sheetSyncError = error.message;
+		}
+		res.json({
+			websiteId: String(website._id),
+			reportRanges,
+			...report,
+			sheetSynced: Boolean(trafficSpreadsheetUrl),
+			trafficSpreadsheetUrl: trafficSpreadsheetUrl || null,
+			sheetSyncError
+		});
 	} catch (error) { next(error); }
 });
 app.patch('/api/traffic/sites/:id', async (req, res, next) => {

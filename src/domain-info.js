@@ -5,6 +5,7 @@ import tls from 'node:tls';
 const rdapTimeoutMs = 8000;
 const dnsTimeoutMs = 5000;
 const tlsTimeoutMs = 6000;
+const ipRdapBootstrapCache = new Map();
 
 const noRecordErrors = new Set(['ENODATA', 'ENOTFOUND', 'ESERVFAIL', 'ECONNREFUSED']);
 const commonCountryCodeSecondLevels = new Set([
@@ -77,7 +78,18 @@ async function fetchRdap(url) {
 
 async function lookupDomainRdap(hostname) {
   for (const candidate of domainCandidates(hostname)) {
-    const data = await fetchRdap(`https://rdap.org/domain/${encodeURIComponent(candidate)}`);
+    let data;
+    try {
+      data = await fetchRdap(`https://rdap.org/domain/${encodeURIComponent(candidate)}`);
+    } catch (error) {
+      const tld = candidate.split('.').at(-1).toLowerCase();
+      if (!['com', 'net'].includes(tld)) throw error;
+      try {
+        data = await fetchRdap(`https://rdap.verisign.com/${tld}/v1/domain/${encodeURIComponent(candidate)}`);
+      } catch (fallbackError) {
+        throw new Error(`${error.message} Verisign RDAP fallback failed: ${fallbackError.message}`);
+      }
+    }
     if (data) return { domain: candidate, data };
   }
   return null;
@@ -105,22 +117,44 @@ function getDaysRemaining(date, now = Date.now()) {
   return date ? Math.ceil((Date.parse(date) - now) / 86400000) : null;
 }
 
-function resolveDns(method, hostname) {
+function resolveDns(method, hostname, ...args) {
   return new Promise((resolve, reject) => {
     const timeout = setTimeout(() => reject(new Error('DNS lookup timed out.')), dnsTimeoutMs);
-    method(hostname).then(resolve, reject).finally(() => clearTimeout(timeout));
+    method(hostname, ...args).then(resolve, reject).finally(() => clearTimeout(timeout));
   });
 }
 
-async function resolveRecords(hostname, warnings) {
-  const [a, aaaa, ns, mx, txt] = await Promise.all(['resolve4', 'resolve6', 'resolveNs', 'resolveMx', 'resolveTxt'].map(async (method) => {
+async function resolveAddressRecord(method, hostname, family, warnings, resolver = dns) {
+  try {
+    return await resolveDns(resolver[method].bind(resolver), hostname);
+  } catch {
     try {
-      return await resolveDns(dns[method].bind(dns), hostname);
+      const addresses = await resolveDns(resolver.lookup.bind(resolver), hostname, { all: true, verbatim: true });
+      return addresses.filter((address) => address.family === family).map((address) => address.address);
     } catch (error) {
-      if (!noRecordErrors.has(error.code)) warnings.push(`${method.replace('resolve', '').toUpperCase()} lookup: ${error.message}`);
+      warnings.push(`${method.replace('resolve', '').toUpperCase()} lookup: ${error.message}`);
       return [];
     }
-  }));
+  }
+}
+
+async function resolveRecord(method, hostname, warnings) {
+  try {
+    return await resolveDns(dns[method].bind(dns), hostname);
+  } catch (error) {
+    if (!noRecordErrors.has(error.code)) warnings.push(`${method.replace('resolve', '').toUpperCase()} lookup: ${error.message}`);
+    return [];
+  }
+}
+
+async function resolveRecords(hostname, warnings) {
+  const [a, aaaa, ns, mx, txt] = await Promise.all([
+    resolveAddressRecord('resolve4', hostname, 4, warnings),
+    resolveAddressRecord('resolve6', hostname, 6, warnings),
+    resolveRecord('resolveNs', hostname, warnings),
+    resolveRecord('resolveMx', hostname, warnings),
+    resolveRecord('resolveTxt', hostname, warnings)
+  ]);
   return {
     ipv4: a,
     ipv6: aaaa,
@@ -130,9 +164,77 @@ async function resolveRecords(hostname, warnings) {
   };
 }
 
+function ipValue(address) {
+  if (isIP(address) === 4) {
+    return address.split('.').reduce((value, part) => (value << 8n) | BigInt(part), 0n);
+  }
+  const [left = '', right = ''] = address.toLowerCase().split('::');
+  const leftGroups = left ? left.split(':') : [];
+  const rightGroups = right ? right.split(':') : [];
+  const missingGroups = 8 - leftGroups.length - rightGroups.length;
+  const groups = address.includes('::')
+    ? [...leftGroups, ...Array(missingGroups).fill('0'), ...rightGroups]
+    : leftGroups;
+  return groups.reduce((value, group) => (value << 16n) | BigInt(parseInt(group, 16)), 0n);
+}
+
+function isIpInRange(address, range) {
+  const [network, prefixText] = range.split('/');
+  const version = isIP(address);
+  if (!version || isIP(network) !== version) return false;
+  const bits = version === 4 ? 32 : 128;
+  const prefix = Number(prefixText);
+  if (!Number.isInteger(prefix) || prefix < 0 || prefix > bits) return false;
+  const shift = BigInt(bits - prefix);
+  return (ipValue(address) >> shift) === (ipValue(network) >> shift);
+}
+
+async function loadIpRdapServices(version) {
+  if (!ipRdapBootstrapCache.has(version)) {
+    ipRdapBootstrapCache.set(
+      version,
+      fetchRdap(`https://data.iana.org/rdap/ipv${version}.json`).then((data) => data?.services || [])
+    );
+  }
+  try {
+    return await ipRdapBootstrapCache.get(version);
+  } catch (error) {
+    ipRdapBootstrapCache.delete(version);
+    throw error;
+  }
+}
+
+async function lookupIpRdapRegistry(address) {
+  const mappedIpv4 = address.toLowerCase().startsWith('::ffff:') ? address.slice(7) : '';
+  const normalizedAddress = isIP(mappedIpv4) === 4 ? mappedIpv4 : address;
+  const version = isIP(normalizedAddress);
+  const services = await loadIpRdapServices(version);
+  const service = services.find(([ranges]) => ranges.some((range) => isIpInRange(normalizedAddress, range)));
+  const baseUrl = service?.[1]?.[0];
+  if (!baseUrl) throw new Error(`No RDAP registry was found for IP address ${address}.`);
+  return fetchRdap(new URL(`ip/${encodeURIComponent(normalizedAddress)}`, baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`).toString());
+}
+
 async function lookupIpRdap(address) {
   if (!isPublicIp(address)) return null;
-  return fetchRdap(`https://rdap.org/ip/${encodeURIComponent(address)}`);
+  let result;
+  let primaryError;
+  try {
+    result = await fetchRdap(`https://rdap.org/ip/${encodeURIComponent(address)}`);
+  } catch (error) {
+    primaryError = error;
+  }
+  if (result) return result;
+  try {
+    result = await lookupIpRdapRegistry(address);
+  } catch (fallbackError) {
+    if (primaryError) {
+      throw new Error(`${primaryError.message} Registry RDAP fallback failed: ${fallbackError.message}`);
+    }
+    throw fallbackError;
+  }
+  if (!result && primaryError) throw primaryError;
+  return result;
 }
 
 function networkDetails(data) {
@@ -223,4 +325,4 @@ export async function inspectDomainHosting(url) {
   };
 }
 
-export const domainInfoInternals = { domainCandidates, eventDate, getDaysRemaining, registrarName };
+export const domainInfoInternals = { domainCandidates, eventDate, getDaysRemaining, isIpInRange, lookupDomainRdap, lookupIpRdap, registrarName, resolveAddressRecord };

@@ -9,7 +9,7 @@ import { claimNextTrafficCheck, completeTrafficCheck, enqueueDailyTrafficRun, fa
 import { inspectDomainHosting } from './domain-info.js';
 import { inspectGoogleTraffic, refreshGoogleRealtimeUsers } from './google-traffic.js';
 import { monitorWebsite } from './monitor.js';
-import { syncPendingSheetRows } from './google-sheets.js';
+import { syncDomainHostingToSheet, syncPendingSheetRows, syncTrafficReportToSheet } from './google-sheets.js';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 let stopping = false;
@@ -53,7 +53,14 @@ async function loop(browser, slot) {
 			try {
 				const result = await inspectGoogleTraffic(website, range);
 				const saved = await completeTrafficCheck(website, runId, result, range);
-				if (saved) console.log(`Worker ${slot} finished Traffic Check for ${website.url}`);
+				if (saved) {
+					console.log(`Worker ${slot} finished Traffic Check for ${website.url}`);
+					try {
+						await syncTrafficReportToSheet(website, result);
+					} catch (sheetError) {
+						console.error(`Worker ${slot} could not sync Traffic Check report for ${website.url}:`, sheetError);
+					}
+				}
 			} catch (error) {
 				console.error(`Worker ${slot} failed Traffic Check for ${website.url}:`, error);
 				await failTrafficCheck(website, runId, error).catch((saveError) => console.error('Unable to save failed Traffic Check:', saveError));
@@ -69,10 +76,27 @@ async function loop(browser, slot) {
 			try {
 				const result = await inspectDomainHosting(website.url);
 				const saved = await completeDomainCheck(website, runId, result);
-				if (saved) console.log(`Worker ${slot} finished domain and hosting lookup for ${website.url}`);
+				if (saved) {
+					console.log(`Worker ${slot} finished domain and hosting lookup for ${website.url}`);
+					try {
+						await syncDomainHostingToSheet(website, result);
+					} catch (sheetError) {
+						console.error(`Worker ${slot} could not sync domain report for ${website.url}:`, sheetError);
+					}
+				}
 			} catch (error) {
 				console.error(`Worker ${slot} failed domain and hosting lookup for ${website.url}:`, error);
-				await failDomainCheck(website, runId, error).catch((saveError) => console.error('Unable to save failed domain lookup:', saveError));
+				const saved = await failDomainCheck(website, runId, error).catch((saveError) => {
+					console.error('Unable to save failed domain lookup:', saveError);
+					return false;
+				});
+				if (saved) {
+					try {
+						await syncDomainHostingToSheet(website, null, error.message);
+					} catch (sheetError) {
+						console.error(`Worker ${slot} could not sync failed domain report for ${website.url}:`, sheetError);
+					}
+				}
 			} finally {
 				clearInterval(aliveSignal);
 			}
