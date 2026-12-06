@@ -13,7 +13,7 @@ import { cancelTrafficRun, deleteTrafficWebsites, enqueueTrafficRun, migrateLega
 import { analyticsDateRangeError, discoverGoogleTrafficProperties, inspectGoogleAnalyticsReports, inspectGoogleTraffic, isValidSearchConsoleSiteUrl, latestTrafficUpdate, matchAnalyticsProperty, matchSearchConsoleSite, searchConsoleToday, trafficDateRange, trafficReportRangeErrors } from './google-traffic.js';
 import { buildCheckPauseUpdate } from './check-options.js';
 import { countHealthyWebsites, countOpenPriorityChecks, latestCheckPerWebsite, nameFromUrl, normalizeUrl, parseBulkText, summarizeWebsiteProgress, toCsv } from './utils.js';
-import { createGoogleAuthorizationUrl, createResultsSheet, disableGoogleSheetSync, exchangeGoogleAuthorizationCode, googleSheetsStatus, pendingSheetRowCount, syncDomainHostingToSheet, syncPendingSheetRows, syncTrafficReportToSheet } from './google-sheets.js';
+import { createGoogleAuthorizationUrl, createResultsSheet, disableGoogleSheetSync, exchangeGoogleAuthorizationCode, googleSheetsStatus, pendingSheetRowCount, syncDomainHostingToSheet, syncDomainResultsToSheet, syncPendingSheetRows, syncTrafficReportToSheet } from './google-sheets.js';
 
 const app = express(); const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } });
 app.use(cors({ origin: config.clientOrigin })); app.use(express.json({ limit: '2mb' }));
@@ -158,6 +158,11 @@ app.post('/api/google-sheets/sync-now', async (_req, res, next) => {
 	try {
 		const result = await syncPendingSheetRows({ force: true, maxBatches: 10 });
 		res.json({ ...result, pending: await pendingSheetRowCount() });
+	} catch (error) { next(error); }
+});
+app.post('/api/google-sheets/sync-domain-now', async (_req, res, next) => {
+	try {
+		res.json(await syncDomainResultsToSheet());
 	} catch (error) { next(error); }
 });
 app.delete('/api/google-sheets/sync', async (req, res, next) => {

@@ -258,11 +258,158 @@ const trafficSheetHeaders = [
   'GA4 Previous Period', 'GA4 Previous Period Daily', 'GSC Daily Breakdown', 'Errors'
 ];
 const domainSheetHeaders = [
-  'Website Name', 'Website URL', 'Status', 'Domain', 'Registrar', 'Registered At', 'Expires At',
+  'Website URL', 'Site Check Result', 'Site Check Issue', 'Domain Check', 'Domain Issue',
+  'Domain', 'Registrar', 'Registered At', 'Expires At',
   'Days Until Expiry', 'Hosting Provider', 'Hosting Country', 'Hosting Network', 'IPv4', 'IPv6',
   'Nameservers', 'Mail Exchangers', 'SPF', 'SSL Issuer', 'SSL Valid From', 'SSL Valid To',
   'SSL Days Remaining', 'SSL Authorized', 'Warnings', 'Error', 'Checked At'
 ];
+const professionalSheetNavy = { red: 0.075, green: 0.145, blue: 0.24 };
+const professionalSheetTint = { red: 0.94, green: 0.96, blue: 0.98 };
+const professionalSheetStyleCache = new Map();
+
+function ensureProfessionalSheetStyle(spreadsheetId, token, worksheet, {
+  designKey,
+  columnCount,
+  urlColumnIndex,
+  centeredRanges = [],
+  wrappedRanges = [],
+  numberFormats = [],
+  columnWidths = []
+}) {
+  const sheetId = worksheet.worksheetId;
+  const cacheKey = `${designKey}:${spreadsheetId}:${sheetId}`;
+  if (professionalSheetStyleCache.has(cacheKey)) return professionalSheetStyleCache.get(cacheKey);
+  const promise = (async () => {
+    const rowsEnd = Math.max(2, Math.min(config.maxWebsites + 1, worksheet.rowCount || 1000));
+    const hasBanding = worksheet.bandedRanges.some(({ range }) => range?.sheetId === sheetId);
+    const filterRange = worksheet.basicFilter?.range;
+    const hasFilter = filterRange?.sheetId === sheetId
+      && filterRange.startRowIndex === 0
+      && filterRange.startColumnIndex === 0
+      && filterRange.endColumnIndex === columnCount;
+    const requests = [
+      {
+        repeatCell: {
+          range: { sheetId, startRowIndex: 1, endRowIndex: rowsEnd, startColumnIndex: 0, endColumnIndex: columnCount },
+          cell: { userEnteredFormat: { verticalAlignment: 'MIDDLE', textFormat: { foregroundColor: { red: 0.16, green: 0.21, blue: 0.29 }, fontFamily: 'Arial', fontSize: 10 } } },
+          fields: 'userEnteredFormat(verticalAlignment,textFormat)'
+        }
+      },
+      ...(
+        urlColumnIndex == null ? [] : [{
+          repeatCell: {
+            range: { sheetId, startRowIndex: 1, endRowIndex: rowsEnd, startColumnIndex: urlColumnIndex, endColumnIndex: urlColumnIndex + 1 },
+            cell: { userEnteredFormat: { horizontalAlignment: 'LEFT', textFormat: { foregroundColor: { red: 0.12, green: 0.34, blue: 0.67 }, underline: true } } },
+            fields: 'userEnteredFormat(horizontalAlignment,textFormat(foregroundColor,underline))'
+          }
+        }]
+      ),
+      ...centeredRanges.map(([startColumnIndex, endColumnIndex]) => ({
+        repeatCell: {
+          range: { sheetId, startRowIndex: 1, endRowIndex: rowsEnd, startColumnIndex, endColumnIndex },
+          cell: { userEnteredFormat: { horizontalAlignment: 'CENTER' } },
+          fields: 'userEnteredFormat(horizontalAlignment)'
+        }
+      })),
+      ...wrappedRanges.map(([startColumnIndex, endColumnIndex]) => ({
+        repeatCell: {
+          range: { sheetId, startRowIndex: 1, endRowIndex: rowsEnd, startColumnIndex, endColumnIndex },
+          cell: { userEnteredFormat: { wrapStrategy: 'WRAP' } },
+          fields: 'userEnteredFormat.wrapStrategy'
+        }
+      })),
+      ...numberFormats.map(({ startColumnIndex, endColumnIndex, pattern }) => ({
+        repeatCell: {
+          range: { sheetId, startRowIndex: 1, endRowIndex: rowsEnd, startColumnIndex, endColumnIndex },
+          cell: { userEnteredFormat: { numberFormat: { type: 'NUMBER', pattern } } },
+          fields: 'userEnteredFormat.numberFormat'
+        }
+      })),
+      {
+        repeatCell: {
+          range: { sheetId, startRowIndex: 0, endRowIndex: 1, startColumnIndex: 0, endColumnIndex: columnCount },
+          cell: {
+            userEnteredFormat: {
+              backgroundColor: professionalSheetNavy,
+              horizontalAlignment: 'CENTER',
+              verticalAlignment: 'MIDDLE',
+              wrapStrategy: 'WRAP',
+              borders: { bottom: { style: 'SOLID_MEDIUM', color: { red: 0.18, green: 0.72, blue: 0.66 } } },
+              textFormat: { foregroundColor: { red: 1, green: 1, blue: 1 }, fontFamily: 'Arial', fontSize: 12, bold: true }
+            }
+          },
+          fields: 'userEnteredFormat(backgroundColor,horizontalAlignment,verticalAlignment,wrapStrategy,borders,textFormat)'
+        }
+      },
+      {
+        updateSheetProperties: {
+          properties: { sheetId, gridProperties: { frozenRowCount: 1 } },
+          fields: 'gridProperties.frozenRowCount'
+        }
+      },
+      {
+        updateDimensionProperties: {
+          range: { sheetId, dimension: 'ROWS', startIndex: 0, endIndex: 1 },
+          properties: { pixelSize: 48 },
+          fields: 'pixelSize'
+        }
+      },
+      ...columnWidths.map(({ startIndex, endIndex, pixelSize }) => ({
+        updateDimensionProperties: {
+          range: { sheetId, dimension: 'COLUMNS', startIndex, endIndex },
+          properties: { pixelSize },
+          fields: 'pixelSize'
+        }
+      }))
+    ];
+    if (!hasBanding) {
+      requests.unshift({
+        addBanding: {
+          bandedRange: {
+            range: { sheetId, startRowIndex: 0, endRowIndex: rowsEnd, startColumnIndex: 0, endColumnIndex: columnCount },
+            rowProperties: {
+              headerColor: professionalSheetNavy,
+              firstBandColor: { red: 1, green: 1, blue: 1 },
+              secondBandColor: professionalSheetTint
+            }
+          }
+        }
+      });
+    }
+    if (!hasFilter) {
+      requests.push({
+        setBasicFilter: {
+          filter: { range: { sheetId, startRowIndex: 0, endRowIndex: rowsEnd, startColumnIndex: 0, endColumnIndex: columnCount } }
+        }
+      });
+    }
+    await sheetsRequest(`${sheetsApi}/${encodeURIComponent(spreadsheetId)}:batchUpdate`, token, {
+      method: 'POST',
+      body: JSON.stringify({ requests })
+    });
+  })();
+  professionalSheetStyleCache.set(cacheKey, promise);
+  promise.catch(() => {
+    if (professionalSheetStyleCache.get(cacheKey) === promise) professionalSheetStyleCache.delete(cacheKey);
+  });
+  return promise;
+}
+
+function ensureSiteWorksheetStyle(spreadsheetId, token, worksheet) {
+  return ensureProfessionalSheetStyle(spreadsheetId, token, worksheet, {
+    designKey: 'site',
+    columnCount: 3,
+    urlColumnIndex: 0,
+    centeredRanges: [[1, 2]],
+    wrappedRanges: [[2, 3]],
+    columnWidths: [
+      { startIndex: 0, endIndex: 1, pixelSize: 280 },
+      { startIndex: 1, endIndex: 2, pixelSize: 140 },
+      { startIndex: 2, endIndex: 3, pixelSize: 520 }
+    ]
+  });
+}
 
 function columnName(columnNumber) {
   let number = columnNumber;
@@ -343,13 +490,47 @@ function storedTrafficReport(website) {
 }
 
 function domainSheetRow(website, result = website.domainHosting?.result, error = website.domainHosting?.error) {
+  const siteRow = googleSheetRow(website, website.lastCheck);
   const hosting = result?.hosting || {};
   const ssl = result?.ssl || {};
   const dns = result?.dns || {};
+  const issues = [...new Set((result?.warnings || []).filter(Boolean))];
+  if (error && !issues.includes(error)) issues.unshift(`Check failed: ${error}`);
+  if (result?.daysUntilExpiry != null) {
+    if (result.daysUntilExpiry < 0) issues.push('Domain has expired');
+    else if (result.daysUntilExpiry === 0) issues.push('Domain expires today');
+    else if (result.daysUntilExpiry <= 30) issues.push(`Domain expires in ${result.daysUntilExpiry} days`);
+  }
+  if (ssl.authorized === false && !issues.some((issue) => /SSL certificate is not trusted/i.test(issue))) {
+    issues.push('SSL certificate is not trusted');
+  }
+  if (ssl.daysRemaining != null) {
+    if (ssl.daysRemaining < 0) issues.push('SSL certificate has expired');
+    else if (ssl.daysRemaining === 0) issues.push('SSL certificate expires today');
+    else if (ssl.daysRemaining <= 30) issues.push(`SSL certificate expires in ${ssl.daysRemaining} days`);
+  }
+  const statusLabels = {
+    'not-checked': 'Not checked',
+    pending: 'Queued',
+    processing: 'Checking',
+    completed: 'Checked',
+    failed: 'Failed',
+    cancelled: 'Cancelled'
+  };
+  const rawStatus = website.domainHosting?.status || 'not-checked';
+  const status = statusLabels[rawStatus] || rawStatus;
+  const issueSummary = issues.length
+    ? issues.join('; ')
+    : rawStatus === 'completed' ? 'No issues found'
+      : rawStatus === 'not-checked' ? 'Not checked'
+        : rawStatus === 'pending' ? 'Check queued'
+          : rawStatus === 'processing' ? 'Check in progress'
+            : rawStatus === 'cancelled' ? 'Check cancelled'
+              : rawStatus === 'failed' ? 'Check failed' : '';
   return [
-    website.name,
-    website.url,
-    website.domainHosting?.status || '',
+    ...siteRow,
+    status,
+    issueSummary,
     result?.domain,
     result?.registrar,
     result?.registeredAt,
@@ -541,7 +722,79 @@ function ensureTrafficWorksheet(spreadsheetId, token, title) {
 function ensureDomainWorksheet(spreadsheetId, token, title) {
   const key = `${spreadsheetId}:${title}`;
   if (domainWorksheetCache?.key === key) return domainWorksheetCache.promise;
-  const promise = ensureDailyWorksheet(spreadsheetId, token, title, domainSheetHeaders);
+  const promise = (async () => {
+    const encodedId = encodeURIComponent(spreadsheetId);
+    const metadata = await sheetsRequest(`${sheetsApi}/${encodedId}`, token);
+    const existingSheet = metadata.sheets?.find(({ properties }) => properties?.title === title);
+    if (existingSheet?.properties?.sheetId != null) {
+      const headerRange = worksheetRange(title, 'A1:E1');
+      const headerData = await sheetsRequest(`${sheetsApi}/${encodedId}/values/${headerRange}`, token);
+      const header = headerData.values?.[0] || [];
+      const oldHeader = header[0] === 'Website Name'
+        && header[1] === 'Website URL'
+        && header[2] === 'Status'
+        && header[3] === 'Issue'
+        && header[4] === 'Domain';
+      const oldHeaderWithoutIssue = header[0] === 'Website Name'
+        && header[1] === 'Website URL'
+        && header[2] === 'Status'
+        && header[3] === 'Domain';
+      if (oldHeader || oldHeaderWithoutIssue) {
+        const sheetId = existingSheet.properties.sheetId;
+        const requests = [
+          {
+            deleteDimension: {
+              range: { sheetId, dimension: 'COLUMNS', startIndex: 0, endIndex: 1 }
+            }
+          },
+          {
+            insertDimension: {
+              range: { sheetId, dimension: 'COLUMNS', startIndex: 1, endIndex: 3 },
+              inheritFromBefore: true
+            }
+          }
+        ];
+        if (oldHeaderWithoutIssue) {
+          requests.push({
+            insertDimension: {
+              range: { sheetId, dimension: 'COLUMNS', startIndex: 4, endIndex: 5 },
+              inheritFromBefore: true
+            }
+          });
+        }
+        await sheetsRequest(`${sheetsApi}/${encodedId}:batchUpdate`, token, {
+          method: 'POST',
+          body: JSON.stringify({ requests })
+        });
+      }
+    }
+    const worksheet = await ensureDailyWorksheet(spreadsheetId, token, title, domainSheetHeaders);
+    await ensureProfessionalSheetStyle(spreadsheetId, token, worksheet, {
+      designKey: 'domain',
+      columnCount: domainSheetHeaders.length,
+      urlColumnIndex: 0,
+      centeredRanges: [[1, 2], [3, 4], [9, 10], [21, 23]],
+      wrappedRanges: [[2, 3], [4, 5], [23, 25]],
+      numberFormats: [
+        { startColumnIndex: 9, endColumnIndex: 10, pattern: '#,##0' },
+        { startColumnIndex: 21, endColumnIndex: 22, pattern: '#,##0' }
+      ],
+      columnWidths: [
+        { startIndex: 0, endIndex: 1, pixelSize: 250 },
+        { startIndex: 1, endIndex: 2, pixelSize: 135 },
+        { startIndex: 2, endIndex: 3, pixelSize: 360 },
+        { startIndex: 3, endIndex: 4, pixelSize: 135 },
+        { startIndex: 4, endIndex: 5, pixelSize: 360 },
+        { startIndex: 5, endIndex: 7, pixelSize: 190 },
+        { startIndex: 7, endIndex: 10, pixelSize: 135 },
+        { startIndex: 10, endIndex: 13, pixelSize: 170 },
+        { startIndex: 13, endIndex: 18, pixelSize: 190 },
+        { startIndex: 18, endIndex: 23, pixelSize: 155 },
+        { startIndex: 23, endIndex: 26, pixelSize: 220 }
+      ]
+    });
+    return worksheet;
+  })();
   domainWorksheetCache = { key, promise };
   promise.catch(() => {
     if (domainWorksheetCache?.promise === promise) domainWorksheetCache = undefined;
@@ -565,7 +818,8 @@ function rowsForWebsites(websites, headers, rowForWebsite) {
 }
 
 async function writeResultsRows(spreadsheetId, rows, token) {
-  const { worksheetTitle, worksheetId } = await ensureDailyWorksheet(spreadsheetId, token);
+  const worksheet = await ensureDailyWorksheet(spreadsheetId, token);
+  const { worksheetTitle, worksheetId } = worksheet;
   const encodedId = encodeURIComponent(spreadsheetId);
   const range = (cells) => worksheetRange(worksheetTitle, cells);
   await sheetsRequest(`${sheetsApi}/${encodedId}/values/${range('A:C')}:clear`, token, { method: 'POST', body: JSON.stringify({}) });
@@ -573,6 +827,7 @@ async function writeResultsRows(spreadsheetId, rows, token) {
     method: 'PUT',
     body: JSON.stringify({ values: rows })
   });
+  await ensureSiteWorksheetStyle(spreadsheetId, token, worksheet);
   return {
     spreadsheetUrl: spreadsheetUrlWithTab(spreadsheetId, worksheetId),
     worksheetTitle,
@@ -597,7 +852,8 @@ async function writeTrafficResultsRows(spreadsheetId, websites, token) {
 
 async function writeDomainResultsRows(spreadsheetId, websites, token) {
   const title = `Domain & Hosting ${currentResultsTabTitle()}`;
-  const { worksheetTitle, worksheetId } = await ensureDomainWorksheet(spreadsheetId, token, title);
+  const worksheet = await ensureDomainWorksheet(spreadsheetId, token, title);
+  const { worksheetTitle, worksheetId } = worksheet;
   const encodedId = encodeURIComponent(spreadsheetId);
   const range = (cells) => worksheetRange(worksheetTitle, cells);
   const lastColumn = columnName(domainSheetHeaders.length);
@@ -805,8 +1061,7 @@ export async function createResultsSheet(websites, {
   if (existingSpreadsheetId) {
     const selectedSheet = await writeResultsRows(existingSpreadsheetId, rows, token);
     const spreadsheetUrl = selectedSheet.spreadsheetUrl;
-    const hasDomainResults = websites.some((website) => website.domainHosting?.result || website.domainHosting?.error);
-    const domainSheet = hasDomainResults ? await writeDomainResultsRows(existingSpreadsheetId, websites, token) : null;
+    const domainSheet = await writeDomainResultsRows(existingSpreadsheetId, websites, token);
     await saveSettings({
       spreadsheetId: existingSpreadsheetId,
       spreadsheetUrl,
@@ -824,30 +1079,15 @@ export async function createResultsSheet(websites, {
   const spreadsheet = await createSpreadsheet(token, 'Website Monitor Results', currentResultsTabTitle(), 3);
   const selectedSheet = await writeResultsRows(spreadsheet.spreadsheetId, rows, token);
   const spreadsheetUrl = selectedSheet.spreadsheetUrl;
-  const hasDomainResults = websites.some((website) => website.domainHosting?.result || website.domainHosting?.error);
-  const domainSheet = hasDomainResults ? await writeDomainResultsRows(spreadsheet.spreadsheetId, websites, token) : null;
+  const domainSheet = await writeDomainResultsRows(spreadsheet.spreadsheetId, websites, token);
   await saveSettings({
     spreadsheetId: spreadsheet.spreadsheetId,
     spreadsheetUrl,
     worksheetTitle: selectedSheet.worksheetTitle,
     lastSpreadsheetId: spreadsheet.spreadsheetId,
     lastSpreadsheetUrl: spreadsheetUrl,
-    ...(domainSheet ? {
-      domainSpreadsheetId: spreadsheet.spreadsheetId,
-      domainSpreadsheetUrl: domainSheet.spreadsheetUrl
-    } : {})
-  });
-  await sheetsRequest(`${sheetsApi}/${encodeURIComponent(spreadsheet.spreadsheetId)}:batchUpdate`, token, {
-    method: 'POST',
-    body: JSON.stringify({
-      requests: [{
-        repeatCell: {
-          range: { sheetId: spreadsheet.sheets.find(({ properties }) => properties.title === selectedSheet.worksheetTitle)?.properties.sheetId, startRowIndex: 0, endRowIndex: 1 },
-          cell: { userEnteredFormat: { backgroundColor: { red: 0.09, green: 0.16, blue: 0.14 }, textFormat: { foregroundColor: { red: 1, green: 1, blue: 1 }, bold: true } } },
-          fields: 'userEnteredFormat(backgroundColor,textFormat)'
-        }
-      }]
-    })
+    domainSpreadsheetId: spreadsheet.spreadsheetId,
+    domainSpreadsheetUrl: domainSheet.spreadsheetUrl
   });
   return { spreadsheetUrl, domainSpreadsheetUrl: domainSheet?.spreadsheetUrl || null, created: true };
 }
@@ -856,7 +1096,9 @@ export async function syncWebsiteStatusToSheet(website, result) {
   const values = await readSettings();
   if (!values.spreadsheetId || !values.refreshToken) return false;
   const token = await accessToken(decryptSecret(values.refreshToken));
-  const { worksheetTitle, worksheetId } = await ensureDailyWorksheet(values.spreadsheetId, token);
+  const worksheet = await ensureDailyWorksheet(values.spreadsheetId, token);
+  const { worksheetTitle, worksheetId } = worksheet;
+  await ensureSiteWorksheetStyle(values.spreadsheetId, token, worksheet);
   if (values.worksheetTitle !== worksheetTitle) {
     const spreadsheetUrl = spreadsheetUrlWithTab(values.spreadsheetId, worksheetId);
     await saveSettings({ worksheetTitle, spreadsheetUrl, lastSpreadsheetUrl: spreadsheetUrl });
@@ -872,6 +1114,16 @@ export async function syncWebsiteStatusToSheet(website, result) {
   }
   const range = worksheetRange(worksheetTitle, `A${rowNumber}:C${rowNumber}`);
   await sheetsRequest(`${sheetsApi}/${encodeURIComponent(values.spreadsheetId)}/values/${range}?valueInputOption=RAW`, token, {
+    method: 'PUT',
+    body: JSON.stringify({ values: [googleSheetRow(website, result)] })
+  });
+  const domainWorksheet = await ensureDomainWorksheet(
+    values.spreadsheetId,
+    token,
+    `Domain & Hosting ${currentResultsTabTitle()}`
+  );
+  const domainRange = worksheetRange(domainWorksheet.worksheetTitle, `A${rowNumber}:C${rowNumber}`);
+  await sheetsRequest(`${sheetsApi}/${encodeURIComponent(values.spreadsheetId)}/values/${domainRange}?valueInputOption=RAW`, token, {
     method: 'PUT',
     body: JSON.stringify({ values: [googleSheetRow(website, result)] })
   });
@@ -920,10 +1172,10 @@ export async function syncDomainHostingToSheet(website, result, error = '') {
     const { worksheetTitle, worksheetId } = await ensureDomainWorksheet(values.spreadsheetId, token, title);
     let rowNumber = Number.isInteger(website.sortOrder) && website.sortOrder >= 0 ? website.sortOrder + 2 : null;
     if (rowNumber === null) {
-      const range = worksheetRange(worksheetTitle, 'A:B');
+      const range = worksheetRange(worksheetTitle, 'A:A');
       const data = await sheetsRequest(`${sheetsApi}/${encodeURIComponent(values.spreadsheetId)}/values/${range}`, token);
       const url = normalizeUrl(website.url);
-      rowNumber = (data.values || []).findIndex((row, index) => index > 0 && safeNormalizeUrl(row[1]) === url) + 1;
+      rowNumber = (data.values || []).findIndex((row, index) => index > 0 && safeNormalizeUrl(row[0]) === url) + 1;
       if (rowNumber < 2) rowNumber = (data.values || []).length + 1;
     }
     const updatedWebsite = {
@@ -935,10 +1187,10 @@ export async function syncDomainHostingToSheet(website, result, error = '') {
         error: error || ''
       }
     };
-    const range = worksheetRange(worksheetTitle, `A${rowNumber}:${columnName(domainSheetHeaders.length)}${rowNumber}`);
+    const range = worksheetRange(worksheetTitle, `D${rowNumber}:${columnName(domainSheetHeaders.length)}${rowNumber}`);
     await sheetsRequest(`${sheetsApi}/${encodeURIComponent(values.spreadsheetId)}/values/${range}?valueInputOption=RAW`, token, {
       method: 'PUT',
-      body: JSON.stringify({ values: [domainSheetRow(updatedWebsite, result || updatedWebsite.domainHosting.result, error)] })
+      body: JSON.stringify({ values: [domainSheetRow(updatedWebsite, result || updatedWebsite.domainHosting.result, error).slice(3)] })
     });
     const domainSpreadsheetUrl = spreadsheetUrlWithTab(values.spreadsheetId, worksheetId);
     await saveSettings({
@@ -950,6 +1202,31 @@ export async function syncDomainHostingToSheet(website, result, error = '') {
   } catch (syncError) {
     await saveSettings({ domainSyncError: syncError.message });
     throw syncError;
+  }
+}
+
+export async function syncDomainResultsToSheet() {
+  const values = await readSettings();
+  if (!values.spreadsheetId || !values.refreshToken) {
+    throw new Error('Configure the Site Check + Domain & Hosting spreadsheet before syncing domain results.');
+  }
+  try {
+    const token = await accessToken(decryptSecret(values.refreshToken));
+    const websites = await Website.find()
+      .populate('lastCheck')
+      .sort({ sortOrder: 1, _id: 1 })
+      .limit(config.maxWebsites)
+      .lean();
+    const domainSheet = await writeDomainResultsRows(values.spreadsheetId, websites, token);
+    await saveSettings({
+      domainSpreadsheetId: values.spreadsheetId,
+      domainSpreadsheetUrl: domainSheet.spreadsheetUrl,
+      domainSyncError: ''
+    });
+    return { spreadsheetUrl: domainSheet.spreadsheetUrl, rows: websites.length };
+  } catch (error) {
+    await saveSettings({ domainSyncError: error.message });
+    throw error;
   }
 }
 
@@ -996,6 +1273,21 @@ export async function syncPendingSheetRows({ force = false, batchSize = 100, max
             valueInputOption: 'RAW',
             data: writable.map((website) => ({
               range: rawWorksheetRange(worksheetTitle, `A${website.sortOrder + 2}:C${website.sortOrder + 2}`),
+              values: [googleSheetRow(website, checkById.get(String(website.lastCheck)))]
+            }))
+          })
+        });
+        const domainWorksheet = await ensureDomainWorksheet(
+          values.spreadsheetId,
+          token,
+          `Domain & Hosting ${currentResultsTabTitle()}`
+        );
+        await sheetsRequest(`${sheetsApi}/${encodeURIComponent(values.spreadsheetId)}/values:batchUpdate`, token, {
+          method: 'POST',
+          body: JSON.stringify({
+            valueInputOption: 'RAW',
+            data: writable.map((website) => ({
+              range: rawWorksheetRange(domainWorksheet.worksheetTitle, `A${website.sortOrder + 2}:C${website.sortOrder + 2}`),
               values: [googleSheetRow(website, checkById.get(String(website.lastCheck)))]
             }))
           })
