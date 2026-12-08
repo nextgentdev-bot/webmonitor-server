@@ -144,6 +144,25 @@ const trafficWebsiteSchema = new mongoose.Schema({
   sortOrder: { type: Number, index: true }
 }, { timestamps: true });
 
+const trafficSheetSyncSchema = new mongoose.Schema({
+  website: { type: mongoose.Schema.Types.ObjectId, ref: 'TrafficWebsite', required: true },
+  tabTitle: { type: String, required: true },
+  name: { type: String, default: '' },
+  url: { type: String, required: true },
+  sortOrder: { type: Number, default: null },
+  report: { type: mongoose.Schema.Types.Mixed, required: true },
+  status: { type: String, enum: ['queued', 'sending'], default: 'queued' },
+  generation: { type: Number },
+  attempts: { type: Number, default: 0 },
+  queuedAt: { type: Date, default: Date.now },
+  retryAt: { type: Date, default: null },
+  leaseUntil: { type: Date, default: null },
+  lastError: { type: String, default: '' }
+}, { timestamps: true });
+
+trafficSheetSyncSchema.index({ website: 1, tabTitle: 1 }, { unique: true });
+trafficSheetSyncSchema.index({ status: 1, retryAt: 1, leaseUntil: 1, queuedAt: 1 });
+
 const domainExpiryNotificationSchema = new mongoose.Schema({
   website: { type: mongoose.Schema.Types.ObjectId, ref: 'Website', required: true },
   expiryDate: { type: String, required: true },
@@ -166,4 +185,5 @@ export const Run = mongoose.model('Run', runSchema);
 export const Setting = mongoose.model('Setting', settingSchema);
 export const DomainRun = mongoose.model('DomainRun', domainRunSchema);
 export const TrafficRun = mongoose.model('TrafficRun', trafficRunSchema);
+export const TrafficSheetSync = mongoose.model('TrafficSheetSync', trafficSheetSyncSchema, 'traffic_sheet_syncs');
 export const DomainExpiryNotification = mongoose.model('DomainExpiryNotification', domainExpiryNotificationSchema);

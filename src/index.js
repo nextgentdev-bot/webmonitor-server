@@ -13,7 +13,7 @@ import { cancelTrafficRun, deleteTrafficWebsites, enqueueTrafficRun, migrateLega
 import { analyticsDateRangeError, discoverGoogleTrafficProperties, inspectGoogleAnalyticsReports, inspectGoogleTraffic, isValidSearchConsoleSiteUrl, latestTrafficUpdate, matchAnalyticsProperty, matchSearchConsoleSite, searchConsoleToday, trafficDateRange, trafficReportRangeErrors } from './google-traffic.js';
 import { buildCheckPauseUpdate } from './check-options.js';
 import { countHealthyWebsites, countOpenPriorityChecks, latestCheckPerWebsite, nameFromUrl, normalizeUrl, parseBulkText, summarizeWebsiteProgress, toCsv } from './utils.js';
-import { createGoogleAuthorizationUrl, createResultsSheet, disableGoogleSheetSync, exchangeGoogleAuthorizationCode, googleSheetsStatus, pendingSheetRowCount, syncDomainHostingToSheet, syncDomainResultsToSheet, syncPendingSheetRows, syncTrafficReportToSheet } from './google-sheets.js';
+import { createGoogleAuthorizationUrl, createResultsSheet, disableGoogleSheetSync, exchangeGoogleAuthorizationCode, googleSheetsStatus, pendingSheetRowCount, queueTrafficReportToSheet, syncDomainHostingToSheet, syncDomainResultsToSheet, syncPendingSheetRows } from './google-sheets.js';
 
 const app = express(); const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } });
 app.use(cors({ origin: config.clientOrigin })); app.use(express.json({ limit: '2mb' }));
@@ -460,7 +460,7 @@ app.post('/api/traffic/sites/:id/report', async (req, res, next) => {
 			.filter(([, error]) => error)
 			.map(([source, error]) => `${source === 'analytics' ? 'GA4' : 'Search Console'}: ${error}`);
 		if (errors.length) return res.status(400).json({ error: errors.join(' ') });
-		const website = await TrafficWebsite.findById(req.params.id).select('name url active traffic').lean();
+		const website = await TrafficWebsite.findById(req.params.id).select('name url active sortOrder traffic').lean();
 		if (!website) return res.status(404).json({ error: 'Website not found.' });
 		const google = await googleSheetsStatus();
 		if (!google.connected) return res.status(400).json({ error: 'Connect Google and grant the Analytics and Search Console permissions first.' });
@@ -486,8 +486,11 @@ app.post('/api/traffic/sites/:id/report', async (req, res, next) => {
 		} });
 		let trafficSpreadsheetUrl = '';
 		let sheetSyncError = '';
+		let sheetSyncPending = false;
 		try {
-			trafficSpreadsheetUrl = await syncTrafficReportToSheet(website, report) || '';
+			const queued = await queueTrafficReportToSheet(website, report);
+			trafficSpreadsheetUrl = queued?.spreadsheetUrl || '';
+			sheetSyncPending = Boolean(queued);
 		} catch (error) {
 			sheetSyncError = error.message;
 		}
@@ -495,7 +498,8 @@ app.post('/api/traffic/sites/:id/report', async (req, res, next) => {
 			websiteId: String(website._id),
 			reportRanges,
 			...report,
-			sheetSynced: Boolean(trafficSpreadsheetUrl),
+			sheetSynced: false,
+			sheetSyncPending,
 			trafficSpreadsheetUrl: trafficSpreadsheetUrl || null,
 			sheetSyncError
 		});

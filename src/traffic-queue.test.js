@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { Setting, TrafficRun, TrafficWebsite, Website } from './models.js';
+import { Setting, TrafficRun, TrafficSheetSync, TrafficWebsite, Website } from './models.js';
 import { cancelTrafficRun, claimNextTrafficCheck, completeTrafficCheck, deleteTrafficWebsites, enqueueDailyTrafficRun, enqueueTrafficRun, migrateLegacyTrafficWebsites } from './traffic-queue.js';
 
 test('queues active websites with either traffic source mapped', async (t) => {
@@ -275,12 +275,14 @@ test('bulk deletes only selected traffic websites and reconciles their runs', as
   const originals = {
     distinct: TrafficWebsite.distinct,
     deleteMany: TrafficWebsite.deleteMany,
+    deleteTrafficSheetSyncs: TrafficSheetSync.deleteMany,
     aggregate: TrafficWebsite.aggregate,
     updateOne: TrafficRun.updateOne
   };
   t.after(() => {
     TrafficWebsite.distinct = originals.distinct;
     TrafficWebsite.deleteMany = originals.deleteMany;
+    TrafficSheetSync.deleteMany = originals.deleteTrafficSheetSyncs;
     TrafficWebsite.aggregate = originals.aggregate;
     TrafficRun.updateOne = originals.updateOne;
   });
@@ -295,6 +297,9 @@ test('bulk deletes only selected traffic websites and reconciles their runs', as
   TrafficWebsite.deleteMany = async (filter) => {
     deleteFilter = filter;
     return { deletedCount: 2 };
+  };
+  TrafficSheetSync.deleteMany = async (filter) => {
+    assert.deepEqual(filter, { website: { $in: ['site-a', 'site-b'] } });
   };
   TrafficWebsite.aggregate = async (pipeline) => {
     runIds.push(pipeline[0].$match['traffic.run']);

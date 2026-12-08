@@ -1,6 +1,6 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import { config } from './config.js';
-import { Check, Setting, TrafficWebsite, Website } from './models.js';
+import { Check, Setting, TrafficSheetSync, TrafficWebsite, Website } from './models.js';
 import { normalizeUrl } from './utils.js';
 
 const tokenUrl = 'https://oauth2.googleapis.com/token';
@@ -70,6 +70,23 @@ async function accessToken(refreshToken) {
 const retryableStatuses = new Set([429, 500, 502, 503, 504]);
 const maxSheetsAttempts = 4;
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const maxInlineRetryDelayMs = 30_000;
+
+function retryAfterMilliseconds(response) {
+  const value = response.headers?.get?.('retry-after');
+  if (!value) return null;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1000;
+  const retryAt = Date.parse(value);
+  return Number.isFinite(retryAt) ? Math.max(0, retryAt - Date.now()) : null;
+}
+
+function sheetsRequestError(response, data, retryAfterMs) {
+  const error = new Error(`Google Sheets request failed (${response.status}): ${data.error?.message || response.statusText}`);
+  error.status = response.status;
+  if (retryAfterMs != null) error.retryAfterMs = retryAfterMs;
+  return error;
+}
 
 // Google answers 429 when too many requests arrive in a minute, and sometimes 5xx. Both are temporary, so they are retried with a growing delay.
 async function sheetsRequest(url, token, options = {}) {
@@ -91,12 +108,14 @@ async function sheetsRequest(url, token, options = {}) {
     }
     const data = await response.json().catch(() => ({}));
     if (response.ok) return data;
+    const retryAfterMs = retryAfterMilliseconds(response);
     if (retryableStatuses.has(response.status) && attempt < maxSheetsAttempts) {
-      const retryAfter = Number(response.headers?.get?.('retry-after'));
-      await wait(Math.min(30_000, Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 1000 * 2 ** (attempt - 1) + Math.random() * 500));
-      continue;
+      if (retryAfterMs == null || retryAfterMs <= maxInlineRetryDelayMs) {
+        await wait(retryAfterMs ?? 1000 * 2 ** (attempt - 1) + Math.random() * 500);
+        continue;
+      }
     }
-    throw new Error(`Google Sheets request failed (${response.status}): ${data.error?.message || response.statusText}`);
+    throw sheetsRequestError(response, data, retryAfterMs);
   }
 }
 
@@ -182,13 +201,13 @@ function spreadsheetUrlWithTab(spreadsheetId, worksheetId) {
   return `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit#gid=${worksheetId}`;
 }
 
-function currentResultsTabTitle() {
+function currentResultsTabTitle(date = new Date()) {
   const dateParts = new Intl.DateTimeFormat('en', {
     timeZone: config.defaultTimezone,
     year: 'numeric',
     month: '2-digit',
     day: '2-digit'
-  }).formatToParts(new Date());
+  }).formatToParts(date);
   const parts = Object.fromEntries(dateParts.map(({ type, value }) => [type, value]));
   return `${parts.year}-${parts.month}-${parts.day}`;
 }
@@ -198,10 +217,40 @@ function worksheetRange(sheetTitle, cells) {
   return `${encodeURIComponent(`'${escapedTitle}'`)}!${cells}`;
 }
 
-async function ensureDailyWorksheet(spreadsheetId, token, title = currentResultsTabTitle(), headers = ['Website URL', 'Status', 'Issue']) {
+async function ensureDailyWorksheet(spreadsheetId, token, title = `Site Check ${currentResultsTabTitle()}`, headers = ['Website URL', 'Status', 'Issue']) {
   const encodedId = encodeURIComponent(spreadsheetId);
   const metadataUrl = `${sheetsApi}/${encodedId}?fields=sheets(properties(sheetId,title,gridProperties(rowCount,columnCount)),bandedRanges(bandedRangeId,range),basicFilter)`;
   let metadata = await sheetsRequest(metadataUrl, token);
+  if (title.startsWith('Site Check ')) {
+    const sheetTitles = new Set((metadata.sheets || []).map(({ properties }) => properties?.title).filter(Boolean));
+    const renamedTitles = new Map();
+    const renameRequests = [];
+    for (const { properties } of metadata.sheets || []) {
+      const oldTitle = properties?.title;
+      const renamedTitle = `Site Check ${oldTitle}`;
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(oldTitle || '') || sheetTitles.has(renamedTitle)) continue;
+      sheetTitles.add(renamedTitle);
+      renamedTitles.set(oldTitle, renamedTitle);
+      renameRequests.push({
+        updateSheetProperties: {
+          properties: { sheetId: properties.sheetId, title: renamedTitle },
+          fields: 'title'
+        }
+      });
+    }
+    if (renameRequests.length) {
+      await sheetsRequest(`${sheetsApi}/${encodedId}:batchUpdate`, token, {
+        method: 'POST',
+        body: JSON.stringify({ requests: renameRequests })
+      });
+      metadata.sheets = metadata.sheets.map((sheet) => ({
+        ...sheet,
+        properties: renamedTitles.has(sheet.properties?.title)
+          ? { ...sheet.properties, title: renamedTitles.get(sheet.properties.title) }
+          : sheet.properties
+      }));
+    }
+  }
   let selectedSheet = metadata.sheets?.find(({ properties }) => properties?.title === title);
   if (!selectedSheet) {
     try {
@@ -258,8 +307,7 @@ const trafficSheetHeaders = [
   'GA4 Previous Period', 'GA4 Previous Period Daily', 'GSC Daily Breakdown', 'Errors'
 ];
 const domainSheetHeaders = [
-  'Website URL', 'Site Check Result', 'Site Check Issue', 'Domain Check', 'Domain Issue',
-  'Domain', 'Registrar', 'Registered At', 'Expires At',
+  'Website URL', 'Domain Check', 'Domain Issue', 'Domain', 'Registrar', 'Registered At', 'Expires At',
   'Days Until Expiry', 'Hosting Provider', 'Hosting Country', 'Hosting Network', 'IPv4', 'IPv6',
   'Nameservers', 'Mail Exchangers', 'SPF', 'SSL Issuer', 'SSL Valid From', 'SSL Valid To',
   'SSL Days Remaining', 'SSL Authorized', 'Warnings', 'Error', 'Checked At'
@@ -490,7 +538,6 @@ function storedTrafficReport(website) {
 }
 
 function domainSheetRow(website, result = website.domainHosting?.result, error = website.domainHosting?.error) {
-  const siteRow = googleSheetRow(website, website.lastCheck);
   const hosting = result?.hosting || {};
   const ssl = result?.ssl || {};
   const dns = result?.dns || {};
@@ -528,7 +575,7 @@ function domainSheetRow(website, result = website.domainHosting?.result, error =
             : rawStatus === 'cancelled' ? 'Check cancelled'
               : rawStatus === 'failed' ? 'Check failed' : '';
   return [
-    ...siteRow,
+    website.url,
     status,
     issueSummary,
     result?.domain,
@@ -739,25 +786,28 @@ function ensureDomainWorksheet(spreadsheetId, token, title) {
         && header[1] === 'Website URL'
         && header[2] === 'Status'
         && header[3] === 'Domain';
-      if (oldHeader || oldHeaderWithoutIssue) {
+      const hasSiteCheckColumns = header[0] === 'Website URL'
+        && header[1] === 'Site Check Result'
+        && header[2] === 'Site Check Issue'
+        && header[3] === 'Domain Check'
+        && header[4] === 'Domain Issue';
+      if (oldHeader || oldHeaderWithoutIssue || hasSiteCheckColumns) {
         const sheetId = existingSheet.properties.sheetId;
-        const requests = [
-          {
+        const requests = hasSiteCheckColumns
+          ? [{
+            deleteDimension: {
+              range: { sheetId, dimension: 'COLUMNS', startIndex: 1, endIndex: 3 }
+            }
+          }]
+          : [{
             deleteDimension: {
               range: { sheetId, dimension: 'COLUMNS', startIndex: 0, endIndex: 1 }
             }
-          },
-          {
-            insertDimension: {
-              range: { sheetId, dimension: 'COLUMNS', startIndex: 1, endIndex: 3 },
-              inheritFromBefore: true
-            }
-          }
-        ];
+          }];
         if (oldHeaderWithoutIssue) {
           requests.push({
             insertDimension: {
-              range: { sheetId, dimension: 'COLUMNS', startIndex: 4, endIndex: 5 },
+              range: { sheetId, dimension: 'COLUMNS', startIndex: 2, endIndex: 3 },
               inheritFromBefore: true
             }
           });
@@ -773,24 +823,22 @@ function ensureDomainWorksheet(spreadsheetId, token, title) {
       designKey: 'domain',
       columnCount: domainSheetHeaders.length,
       urlColumnIndex: 0,
-      centeredRanges: [[1, 2], [3, 4], [9, 10], [21, 23]],
-      wrappedRanges: [[2, 3], [4, 5], [23, 25]],
+      centeredRanges: [[1, 2], [7, 8], [19, 21]],
+      wrappedRanges: [[2, 3], [21, 23]],
       numberFormats: [
-        { startColumnIndex: 9, endColumnIndex: 10, pattern: '#,##0' },
-        { startColumnIndex: 21, endColumnIndex: 22, pattern: '#,##0' }
+        { startColumnIndex: 7, endColumnIndex: 8, pattern: '#,##0' },
+        { startColumnIndex: 19, endColumnIndex: 20, pattern: '#,##0' }
       ],
       columnWidths: [
         { startIndex: 0, endIndex: 1, pixelSize: 250 },
         { startIndex: 1, endIndex: 2, pixelSize: 135 },
         { startIndex: 2, endIndex: 3, pixelSize: 360 },
-        { startIndex: 3, endIndex: 4, pixelSize: 135 },
-        { startIndex: 4, endIndex: 5, pixelSize: 360 },
-        { startIndex: 5, endIndex: 7, pixelSize: 190 },
-        { startIndex: 7, endIndex: 10, pixelSize: 135 },
-        { startIndex: 10, endIndex: 13, pixelSize: 170 },
-        { startIndex: 13, endIndex: 18, pixelSize: 190 },
-        { startIndex: 18, endIndex: 23, pixelSize: 155 },
-        { startIndex: 23, endIndex: 26, pixelSize: 220 }
+        { startIndex: 3, endIndex: 5, pixelSize: 190 },
+        { startIndex: 5, endIndex: 8, pixelSize: 135 },
+        { startIndex: 8, endIndex: 11, pixelSize: 170 },
+        { startIndex: 11, endIndex: 16, pixelSize: 190 },
+        { startIndex: 16, endIndex: 21, pixelSize: 155 },
+        { startIndex: 21, endIndex: 24, pixelSize: 220 }
       ]
     });
     return worksheet;
@@ -879,7 +927,7 @@ export function createGoogleAuthorizationUrl(state, redirectUri = config.googleO
   url.searchParams.set('scope', 'openid email https://www.googleapis.com/auth/spreadsheets https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/analytics.readonly https://www.googleapis.com/auth/webmasters.readonly');
   url.searchParams.set('access_type', 'offline');
   url.searchParams.set('include_granted_scopes', 'true');
-  url.searchParams.set('prompt', 'consent');
+  url.searchParams.set('prompt', 'select_account consent');
   url.searchParams.set('state', state);
   return url.toString();
 }
@@ -1076,7 +1124,7 @@ export async function createResultsSheet(websites, {
     return { spreadsheetUrl, domainSpreadsheetUrl: domainSheet?.spreadsheetUrl || null, created: false };
   }
 
-  const spreadsheet = await createSpreadsheet(token, 'Website Monitor Results', currentResultsTabTitle(), 3);
+  const spreadsheet = await createSpreadsheet(token, 'Website Monitor Results', `Site Check ${currentResultsTabTitle()}`, 3);
   const selectedSheet = await writeResultsRows(spreadsheet.spreadsheetId, rows, token);
   const spreadsheetUrl = selectedSheet.spreadsheetUrl;
   const domainSheet = await writeDomainResultsRows(spreadsheet.spreadsheetId, websites, token);
@@ -1117,49 +1165,182 @@ export async function syncWebsiteStatusToSheet(website, result) {
     method: 'PUT',
     body: JSON.stringify({ values: [googleSheetRow(website, result)] })
   });
-  const domainWorksheet = await ensureDomainWorksheet(
-    values.spreadsheetId,
-    token,
-    `Domain & Hosting ${currentResultsTabTitle()}`
-  );
-  const domainRange = worksheetRange(domainWorksheet.worksheetTitle, `A${rowNumber}:C${rowNumber}`);
-  await sheetsRequest(`${sheetsApi}/${encodeURIComponent(values.spreadsheetId)}/values/${domainRange}?valueInputOption=RAW`, token, {
-    method: 'PUT',
-    body: JSON.stringify({ values: [googleSheetRow(website, result)] })
-  });
   return true;
 }
 
-export async function syncTrafficReportToSheet(website, report) {
+const trafficSheetSyncBatchSize = 50;
+const trafficSheetSyncLeaseMs = 10 * 60 * 1000;
+const trafficSheetSyncMaxBackoffMs = 60 * 60 * 1000;
+let trafficSheetSyncRunning = false;
+
+export async function queueTrafficReportToSheet(website, report, now = new Date()) {
   const values = await readSettings();
   const spreadsheetId = values.trafficOutputSpreadsheetId;
   if (!spreadsheetId || !values.refreshToken) return false;
+  const identity = { website: website._id, tabTitle: `Traffic ${currentResultsTabTitle(now)}` };
+  const update = {
+    $set: {
+      name: website.name || '',
+      url: website.url,
+      sortOrder: Number.isInteger(website.sortOrder) && website.sortOrder >= 0 ? website.sortOrder : null,
+      report,
+      queuedAt: new Date(now),
+      retryAt: null,
+      attempts: 0,
+      lastError: ''
+    },
+    $inc: { generation: 1 }
+  };
   try {
-    const token = await accessToken(decryptSecret(values.refreshToken));
-    const title = `Traffic ${currentResultsTabTitle()}`;
-    const { worksheetTitle, worksheetId } = await ensureTrafficWorksheet(spreadsheetId, token, title);
-    let rowNumber = Number.isInteger(website.sortOrder) && website.sortOrder >= 0 ? website.sortOrder + 2 : null;
-    if (rowNumber === null) {
-      const range = worksheetRange(worksheetTitle, 'A:B');
-      const data = await sheetsRequest(`${sheetsApi}/${encodeURIComponent(spreadsheetId)}/values/${range}`, token);
-      const url = normalizeUrl(website.url);
-      rowNumber = (data.values || []).findIndex((row, index) => index > 0 && safeNormalizeUrl(row[1]) === url) + 1;
-      if (rowNumber < 2) rowNumber = (data.values || []).length + 1;
-    }
-    const range = worksheetRange(worksheetTitle, `A${rowNumber}:${columnName(trafficSheetHeaders.length)}${rowNumber}`);
-    await sheetsRequest(`${sheetsApi}/${encodeURIComponent(spreadsheetId)}/values/${range}?valueInputOption=RAW`, token, {
-      method: 'PUT',
-      body: JSON.stringify({ values: [trafficSheetRow(website, report)] })
-    });
-    const trafficSpreadsheetUrl = spreadsheetUrlWithTab(spreadsheetId, worksheetId);
-    await saveSettings({
-      trafficOutputSpreadsheetUrl: trafficSpreadsheetUrl,
-      trafficSyncError: ''
-    });
-    return trafficSpreadsheetUrl;
+    await TrafficSheetSync.findOneAndUpdate(identity, update, { upsert: true, new: true });
   } catch (error) {
-    await saveSettings({ trafficSyncError: error.message });
-    throw error;
+    if (error.code !== 11000) throw error;
+    await TrafficSheetSync.findOneAndUpdate(identity, update, { new: true });
+  }
+  return {
+    spreadsheetUrl: values.trafficOutputSpreadsheetUrl
+      || `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit`
+  };
+}
+
+function trafficSheetSyncClaimFilter(now, tabTitle) {
+  return {
+    ...(tabTitle ? { tabTitle } : {}),
+    $or: [
+      { status: 'queued', $or: [{ retryAt: null }, { retryAt: { $lte: now } }] },
+      { status: 'sending', leaseUntil: { $lte: now } }
+    ]
+  };
+}
+
+async function claimTrafficSheetSyncBatch(now, limit) {
+  const jobs = [];
+  let tabTitle;
+  for (let index = 0; index < limit; index += 1) {
+    const job = await TrafficSheetSync.findOneAndUpdate(
+      trafficSheetSyncClaimFilter(now, tabTitle),
+      {
+        $set: { status: 'sending', leaseUntil: new Date(now.getTime() + trafficSheetSyncLeaseMs), retryAt: null },
+        $inc: { attempts: 1 }
+      },
+      { sort: { queuedAt: 1, _id: 1 }, new: true }
+    );
+    if (!job) break;
+    const claimedJob = job.toObject ? job.toObject() : job;
+    tabTitle = claimedJob.tabTitle;
+    jobs.push(claimedJob);
+  }
+  return jobs;
+}
+
+function retryTrafficSheetSyncAt(error, attempts, now) {
+  const backoffMs = Math.min(trafficSheetSyncMaxBackoffMs, 30_000 * (2 ** Math.min(attempts - 1, 7)));
+  return new Date(now.getTime() + Math.max(backoffMs, Number(error.retryAfterMs) || 0));
+}
+
+async function trafficSheetBatchData(spreadsheetId, worksheetTitle, token, jobs) {
+  const unordered = jobs.filter(({ sortOrder }) => !Number.isInteger(sortOrder) || sortOrder < 0);
+  const rowByUrl = new Map();
+  let nextAppendRow = 2;
+  if (unordered.length) {
+    const urlRange = worksheetRange(worksheetTitle, 'A:A');
+    const existing = await sheetsRequest(`${sheetsApi}/${encodeURIComponent(spreadsheetId)}/values/${urlRange}`, token);
+    const rows = existing.values || [];
+    rows.forEach((row, index) => {
+      if (index > 0 && row[0]) rowByUrl.set(safeNormalizeUrl(row[0]), index + 1);
+    });
+    nextAppendRow = Math.max(2, rows.length + 1);
+  }
+
+  const data = [];
+  const orderedJobs = [...jobs].sort((first, second) => {
+    const firstOrder = Number.isInteger(first.sortOrder) && first.sortOrder >= 0 ? first.sortOrder : Number.MAX_SAFE_INTEGER;
+    const secondOrder = Number.isInteger(second.sortOrder) && second.sortOrder >= 0 ? second.sortOrder : Number.MAX_SAFE_INTEGER;
+    return firstOrder - secondOrder || String(first._id).localeCompare(String(second._id));
+  });
+  for (const job of orderedJobs) {
+    let rowNumber;
+    if (Number.isInteger(job.sortOrder) && job.sortOrder >= 0) {
+      rowNumber = job.sortOrder + 2;
+    } else {
+      const key = safeNormalizeUrl(job.url);
+      rowNumber = rowByUrl.get(key);
+      if (!rowNumber) {
+        rowNumber = nextAppendRow;
+        nextAppendRow += 1;
+        rowByUrl.set(key, rowNumber);
+      }
+    }
+    const lastColumn = columnName(trafficSheetHeaders.length);
+    data.push({
+      range: rawWorksheetRange(worksheetTitle, `A${rowNumber}:${lastColumn}${rowNumber}`),
+      values: [trafficSheetRow(job, job.report)]
+    });
+  }
+  return data;
+}
+
+function generationFilters(jobs) {
+  return jobs.map(({ _id, generation }) => ({ _id, generation, status: 'sending' }));
+}
+
+function supersededGenerationFilters(jobs) {
+  return jobs.map(({ _id, generation }) => ({ _id, generation: { $ne: generation }, status: 'sending' }));
+}
+
+export async function syncPendingTrafficSheetRows(now = new Date(), limit = trafficSheetSyncBatchSize) {
+  if (trafficSheetSyncRunning) return { claimed: 0, synced: 0, failed: 0 };
+  trafficSheetSyncRunning = true;
+  try {
+    const values = await readSettings();
+    if (!values.trafficOutputSpreadsheetId || !values.refreshToken) return { claimed: 0, synced: 0, failed: 0 };
+    const token = await accessToken(decryptSecret(values.refreshToken));
+    const jobs = await claimTrafficSheetSyncBatch(new Date(now), limit);
+    const summary = { claimed: jobs.length, synced: 0, failed: 0, errors: [] };
+    if (!jobs.length) return summary;
+
+    const groups = new Map();
+    for (const job of jobs) {
+      if (!groups.has(job.tabTitle)) groups.set(job.tabTitle, []);
+      groups.get(job.tabTitle).push(job);
+    }
+    let latestSpreadsheetUrl = '';
+    let lastError = '';
+    for (const [tabTitle, group] of groups) {
+      try {
+        const worksheet = await ensureTrafficWorksheet(values.trafficOutputSpreadsheetId, token, tabTitle);
+        const data = await trafficSheetBatchData(values.trafficOutputSpreadsheetId, worksheet.worksheetTitle, token, group);
+        await sheetsRequest(`${sheetsApi}/${encodeURIComponent(values.trafficOutputSpreadsheetId)}/values:batchUpdate`, token, {
+          method: 'POST',
+          body: JSON.stringify({ valueInputOption: 'RAW', data })
+        });
+        latestSpreadsheetUrl = spreadsheetUrlWithTab(values.trafficOutputSpreadsheetId, worksheet.worksheetId);
+        await saveSettings({ trafficOutputSpreadsheetUrl: latestSpreadsheetUrl });
+        await TrafficSheetSync.deleteMany({ $or: generationFilters(group) });
+        await TrafficSheetSync.updateMany(
+          { $or: supersededGenerationFilters(group) },
+          { $set: { status: 'queued', retryAt: null, leaseUntil: null } }
+        );
+        summary.synced += group.length;
+      } catch (error) {
+        lastError = error.message || String(error);
+        const retryAt = retryTrafficSheetSyncAt(error, Math.max(...group.map(({ attempts }) => attempts || 1)), new Date(now));
+        await TrafficSheetSync.updateMany(
+          { $or: generationFilters(group) },
+          { $set: { status: 'queued', retryAt, leaseUntil: null, lastError: lastError.slice(0, 2000) } }
+        );
+        await TrafficSheetSync.updateMany(
+          { $or: supersededGenerationFilters(group) },
+          { $set: { status: 'queued', retryAt, leaseUntil: null, lastError: lastError.slice(0, 2000) } }
+        );
+        summary.failed += group.length;
+        summary.errors.push({ tabTitle, count: group.length, error: lastError });
+      }
+    }
+    await saveSettings({ trafficSyncError: lastError });
+    return summary;
+  } finally {
+    trafficSheetSyncRunning = false;
   }
 }
 
@@ -1187,10 +1368,10 @@ export async function syncDomainHostingToSheet(website, result, error = '') {
         error: error || ''
       }
     };
-    const range = worksheetRange(worksheetTitle, `D${rowNumber}:${columnName(domainSheetHeaders.length)}${rowNumber}`);
+    const range = worksheetRange(worksheetTitle, `B${rowNumber}:${columnName(domainSheetHeaders.length)}${rowNumber}`);
     await sheetsRequest(`${sheetsApi}/${encodeURIComponent(values.spreadsheetId)}/values/${range}?valueInputOption=RAW`, token, {
       method: 'PUT',
-      body: JSON.stringify({ values: [domainSheetRow(updatedWebsite, result || updatedWebsite.domainHosting.result, error).slice(3)] })
+      body: JSON.stringify({ values: [domainSheetRow(updatedWebsite, result || updatedWebsite.domainHosting.result, error).slice(1)] })
     });
     const domainSpreadsheetUrl = spreadsheetUrlWithTab(values.spreadsheetId, worksheetId);
     await saveSettings({
@@ -1277,21 +1458,6 @@ export async function syncPendingSheetRows({ force = false, batchSize = 100, max
             }))
           })
         });
-        const domainWorksheet = await ensureDomainWorksheet(
-          values.spreadsheetId,
-          token,
-          `Domain & Hosting ${currentResultsTabTitle()}`
-        );
-        await sheetsRequest(`${sheetsApi}/${encodeURIComponent(values.spreadsheetId)}/values:batchUpdate`, token, {
-          method: 'POST',
-          body: JSON.stringify({
-            valueInputOption: 'RAW',
-            data: writable.map((website) => ({
-              range: rawWorksheetRange(domainWorksheet.worksheetTitle, `A${website.sortOrder + 2}:C${website.sortOrder + 2}`),
-              values: [googleSheetRow(website, checkById.get(String(website.lastCheck)))]
-            }))
-          })
-        });
       }
       // Websites whose check no longer exists have nothing to write, so they are marked as done too. Only the exact check that was sent is marked, so a newer result is never skipped.
       await Website.bulkWrite(websites.map((website) => ({
@@ -1327,6 +1493,7 @@ export async function disableGoogleSheetSync(scope = 'site') {
   ];
   if (scope === 'traffic') {
     removeKeys.push('googleSheets:trafficSyncError');
+    await TrafficSheetSync.deleteMany({});
   } else {
     removeKeys.push('googleSheets:domainSpreadsheetId', 'googleSheets:domainSpreadsheetUrl', 'googleSheets:domainSyncError');
   }

@@ -1,4 +1,4 @@
-import { Setting, TrafficRun, TrafficWebsite, Website } from './models.js';
+import { Setting, TrafficRun, TrafficSheetSync, TrafficWebsite, Website } from './models.js';
 import { config } from './config.js';
 import { inspectGoogleTraffic, latestTrafficUpdate, searchConsoleDateRange, trafficDateRange } from './google-traffic.js';
 
@@ -288,6 +288,7 @@ export async function deleteTrafficWebsites(ids) {
   const filter = { _id: { $in: ids } };
   const runIds = await TrafficWebsite.distinct('traffic.run', filter);
   const result = await TrafficWebsite.deleteMany(filter);
+  await TrafficSheetSync.deleteMany({ website: { $in: ids } });
   await Promise.all(runIds.map((runId) => reconcileTrafficRuns([runId])));
   return result.deletedCount;
 }

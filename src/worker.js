@@ -9,7 +9,7 @@ import { claimNextTrafficCheck, completeTrafficCheck, enqueueDailyTrafficRun, fa
 import { inspectDomainHosting } from './domain-info.js';
 import { inspectGoogleTraffic, refreshGoogleRealtimeUsers } from './google-traffic.js';
 import { monitorWebsite } from './monitor.js';
-import { syncDomainHostingToSheet, syncPendingSheetRows, syncTrafficReportToSheet } from './google-sheets.js';
+import { queueTrafficReportToSheet, syncDomainHostingToSheet, syncPendingSheetRows, syncPendingTrafficSheetRows } from './google-sheets.js';
 import { missingDomainExpiryEmailConfig, sendDueDomainExpiryReminders } from './domain-expiry-email.js';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -57,9 +57,9 @@ async function loop(browser, slot) {
 				if (saved) {
 					console.log(`Worker ${slot} finished Traffic Check for ${website.url}`);
 					try {
-						await syncTrafficReportToSheet(website, result);
+						await queueTrafficReportToSheet(website, result);
 					} catch (sheetError) {
-						console.error(`Worker ${slot} could not sync Traffic Check report for ${website.url}:`, sheetError);
+						console.error(`Worker ${slot} could not queue Traffic Check report for Google Sheets for ${website.url}:`, sheetError);
 					}
 				}
 			} catch (error) {
@@ -244,6 +244,24 @@ async function main() {
 			if (result.synced) console.log(`Synced ${result.synced} results to the Google Sheet.`);
 		}).catch((error) => console.error('Google Sheet sync failed, will retry:', error.message));
 	}, 5000);
+	let trafficSheetSyncing = false;
+	const syncTrafficSheetQueue = async () => {
+		if (trafficSheetSyncing) return;
+		trafficSheetSyncing = true;
+		try {
+			const result = await syncPendingTrafficSheetRows();
+			if (result.synced) console.log(`Synced ${result.synced} Traffic Check reports to Google Sheets.`);
+			for (const issue of result.errors || []) {
+				console.error(`Google Sheets traffic batch failed for ${issue.count} report${issue.count === 1 ? '' : 's'} in ${issue.tabTitle}: ${issue.error}`);
+			}
+		} catch (error) {
+			console.error('Traffic Check Google Sheets sync failed; queued reports will retry:', error.message);
+		} finally {
+			trafficSheetSyncing = false;
+		}
+	};
+	syncTrafficSheetQueue();
+	const trafficSheetSync = setInterval(syncTrafficSheetQueue, 10000);
 	process.on('SIGTERM', () => { stopping = true; });
 	process.on('SIGINT', () => { stopping = true; });
 	try {
@@ -261,6 +279,7 @@ async function main() {
 		clearInterval(domainExpiryReminder);
 		clearInterval(realtimeTraffic);
 		clearInterval(sheetSync);
+		clearInterval(trafficSheetSync);
 		await updateWorkerHeartbeat('offline');
 		await browser.close();
 	}

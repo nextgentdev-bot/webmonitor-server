@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { config } from './config.js';
-import { Setting, Website } from './models.js';
-import { createGoogleAuthorizationUrl, createResultsSheet, disableGoogleSheetSync, exchangeGoogleAuthorizationCode, formatGoogleSheetStatus, syncDomainHostingToSheet, syncDomainResultsToSheet, syncTrafficReportToSheet, syncWebsiteStatusToSheet } from './google-sheets.js';
+import { Setting, TrafficSheetSync, Website } from './models.js';
+import { createGoogleAuthorizationUrl, createResultsSheet, disableGoogleSheetSync, exchangeGoogleAuthorizationCode, formatGoogleSheetStatus, queueTrafficReportToSheet, syncDomainHostingToSheet, syncDomainResultsToSheet, syncPendingTrafficSheetRows, syncWebsiteStatusToSheet } from './google-sheets.js';
 
 const homepage = { statusCode: 200, sslValid: true, blank: false, timedOut: false };
 
@@ -47,6 +47,7 @@ test('builds a Google OAuth URL with the registered redirect URI and private she
     assert.equal(authorization.searchParams.get('client_id'), 'client-id');
     assert.equal(authorization.searchParams.get('redirect_uri'), config.googleOAuthRedirectUri);
     assert.equal(authorization.searchParams.get('state'), 'signed-state');
+    assert.equal(authorization.searchParams.get('prompt'), 'select_account consent');
     assert.match(authorization.searchParams.get('scope'), /spreadsheets/);
     assert.match(authorization.searchParams.get('scope'), /drive\.file/);
     assert.match(authorization.searchParams.get('scope'), /analytics\.readonly/);
@@ -70,8 +71,17 @@ test('creates a results sheet and updates completed check rows', async () => {
   const previousFindOneAndUpdate = Setting.findOneAndUpdate;
   const previousDeleteMany = Setting.deleteMany;
   const previousWebsiteFind = Website.find;
+  const previousTrafficSheetSync = {
+    findOneAndUpdate: TrafficSheetSync.findOneAndUpdate,
+    deleteMany: TrafficSheetSync.deleteMany,
+    updateMany: TrafficSheetSync.updateMany
+  };
   const storedSettings = new Map();
+  const trafficSyncJobs = [];
+  let nextTrafficSyncJobId = 1;
   const sheetWrites = [];
+  const trafficBatchWrites = [];
+  let failTrafficBatchWrite = false;
   const findSheetWrite = (predicate) => sheetWrites.find(predicate);
   const sheetClears = [];
   const professionalFormattingRequests = [];
@@ -79,6 +89,7 @@ test('creates a results sheet and updates completed check rows', async () => {
   let trafficSpreadsheetCreates = 0;
   let dateTabTitle = '';
   let dateTabSheetId = 9;
+  let dateTabRenamed = false;
   let hasDateTab = false;
   const dateParts = new Intl.DateTimeFormat('en', {
     timeZone: 'UTC',
@@ -92,10 +103,11 @@ test('creates a results sheet and updates completed check rows', async () => {
   let domainTabTitle = '';
   let hasDomainTab = false;
   let domainRowsForSync = [];
-  let legacyDomainIssueColumnInserted = false;
+  let domainSiteColumnsRemoved = false;
   let hasSeparateTrafficSheet = true;
   let legacyTrafficNameColumnRemoved = false;
   let trafficFormattingRequests = [];
+  let includeUnorderedTrafficRows = false;
   const dateTabAddRequests = [];
   config.googleOAuthClientId = 'client-id';
   config.googleOAuthClientSecret = 'client-secret';
@@ -111,6 +123,67 @@ test('creates a results sheet and updates completed check rows', async () => {
   });
   Setting.deleteMany = async ({ key }) => {
     for (const settingKey of key.$in) storedSettings.delete(settingKey);
+  };
+  TrafficSheetSync.findOneAndUpdate = async (filter, update, options = {}) => {
+    let job;
+    if (filter.website) {
+      job = trafficSyncJobs.find((entry) => String(entry.website) === String(filter.website) && entry.tabTitle === filter.tabTitle);
+      if (!job && !options.upsert) return null;
+      if (!job) {
+        job = {
+          _id: `traffic-sync-${nextTrafficSyncJobId++}`,
+          website: filter.website,
+          tabTitle: filter.tabTitle,
+          status: 'queued',
+          attempts: 0,
+          generation: 0,
+          retryAt: null,
+          leaseUntil: null
+        };
+        trafficSyncJobs.push(job);
+      }
+    } else {
+      const now = filter.$or[0].$or[1].retryAt.$lte;
+      job = trafficSyncJobs.find((entry) =>
+        (!filter.tabTitle || entry.tabTitle === filter.tabTitle)
+        && (
+          (entry.status === 'queued' && (!entry.retryAt || entry.retryAt <= now))
+          || (entry.status === 'sending' && entry.leaseUntil && entry.leaseUntil <= now)
+        )
+      );
+      if (!job) return null;
+    }
+    Object.assign(job, update.$set || {});
+    for (const [key, increment] of Object.entries(update.$inc || {})) job[key] = (job[key] || 0) + increment;
+    return { ...job };
+  };
+  TrafficSheetSync.deleteMany = async (filter) => {
+    if (!filter.$or) {
+      const deletedCount = trafficSyncJobs.length;
+      trafficSyncJobs.length = 0;
+      return { deletedCount };
+    }
+    const matches = (entry) => filter.$or.some((candidate) =>
+      String(entry._id) === String(candidate._id)
+      && entry.generation === candidate.generation
+      && entry.status === candidate.status
+    );
+    const before = trafficSyncJobs.length;
+    for (let index = trafficSyncJobs.length - 1; index >= 0; index -= 1) {
+      if (matches(trafficSyncJobs[index])) trafficSyncJobs.splice(index, 1);
+    }
+    return { deletedCount: before - trafficSyncJobs.length };
+  };
+  TrafficSheetSync.updateMany = async (filter, update) => {
+    for (const entry of trafficSyncJobs) {
+      if (filter.$or.some((candidate) =>
+        String(entry._id) === String(candidate._id)
+        && (candidate.generation?.$ne != null
+          ? entry.generation !== candidate.generation.$ne
+          : entry.generation === candidate.generation)
+        && entry.status === candidate.status
+      )) Object.assign(entry, update.$set);
+    }
   };
   globalThis.fetch = async (input, options = {}) => {
     const url = String(input);
@@ -192,6 +265,24 @@ test('creates a results sheet and updates completed check rows', async () => {
       if (requests.some((request) => request.repeatCell?.cell?.userEnteredFormat?.textFormat?.fontSize === 12)) {
         trafficFormattingRequests = requests;
       }
+      const addSheet = requests.find((request) => request.addSheet);
+      if (addSheet) {
+        trafficTabTitle = addSheet.addSheet.properties.title;
+        hasTrafficTab = true;
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    }
+    if (url === 'https://sheets.googleapis.com/v4/spreadsheets/traffic-sheet/values:batchUpdate') {
+      trafficBatchWrites.push(JSON.parse(options.body));
+      if (failTrafficBatchWrite) {
+        return {
+          ok: false,
+          status: 429,
+          statusText: 'Too Many Requests',
+          headers: { get: (name) => name.toLowerCase() === 'retry-after' ? '0.001' : null },
+          json: async () => ({ error: { message: 'Quota exceeded for write requests.' } })
+        };
+      }
       return { ok: true, status: 200, json: async () => ({}) };
     }
     if (url === 'https://sheets.googleapis.com/v4/spreadsheets/created-traffic-sheet' || url.startsWith('https://sheets.googleapis.com/v4/spreadsheets/created-traffic-sheet?fields=')) {
@@ -240,7 +331,14 @@ test('creates a results sheet and updates completed check rows', async () => {
       if (requests.some((request) => request.repeatCell?.cell?.userEnteredFormat?.textFormat?.fontSize === 12)) {
         professionalFormattingRequests.push(requests);
       }
-      if (requests.some((request) => request.deleteDimension || request.insertDimension)) legacyDomainIssueColumnInserted = true;
+      if (requests.some((request) => request.deleteDimension?.range?.startIndex === 1 && request.deleteDimension?.range?.endIndex === 3)) {
+        domainSiteColumnsRemoved = true;
+      }
+      const renameRequest = requests.find((request) => request.updateSheetProperties?.properties?.title);
+      if (renameRequest) {
+        dateTabTitle = renameRequest.updateSheetProperties.properties.title;
+        dateTabRenamed = true;
+      }
       const request = requests[0];
       if (request.addSheet) {
         const title = request.addSheet.properties.title;
@@ -259,8 +357,23 @@ test('creates a results sheet and updates completed check rows', async () => {
       if (url.startsWith('https://sheets.googleapis.com/v4/spreadsheets/traffic-sheet/values/') && url.includes('A1:B1')) {
         return { ok: true, status: 200, json: async () => ({ values: [['Website Name', 'Website URL']] }) };
       }
+      if (url.startsWith('https://sheets.googleapis.com/v4/spreadsheets/traffic-sheet/values/') && url.includes('A:A')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ values: includeUnorderedTrafficRows ? [
+            ['Website URL'],
+            ['https://other.example'],
+            ['https://unordered.example']
+          ] : [] })
+        };
+      }
       if (url.startsWith('https://sheets.googleapis.com/v4/spreadsheets/existing-sheet/values/') && url.includes('A1:E1')) {
-        return { ok: true, status: 200, json: async () => ({ values: [['Website Name', 'Website URL', 'Status', 'Domain']] }) };
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ values: [['Website URL', 'Site Check Result', 'Site Check Issue', 'Domain Check', 'Domain Issue']] })
+        };
       }
       return { ok: true, status: 200, json: async () => ({ values: [] }) };
     }
@@ -297,30 +410,31 @@ test('creates a results sheet and updates completed check rows', async () => {
     const initialDomainTable = findSheetWrite(({ url, body }) => url.includes('Domain%20%26%20Hosting') && body.values[1]?.[0] === 'https://example.com');
     assert.ok(initialDomainTable);
     assert.deepEqual(initialDomainTable.body.values[0].slice(0, 5), [
-      'Website URL', 'Site Check Result', 'Site Check Issue', 'Domain Check', 'Domain Issue'
+      'Website URL', 'Domain Check', 'Domain Issue', 'Domain', 'Registrar'
     ]);
-    assert.equal(initialDomainTable.body.values[1][1], 'Site OK');
-    assert.equal(initialDomainTable.body.values[1][3], 'Not checked');
+    assert.equal(initialDomainTable.body.values[1][1], 'Not checked');
     assert.ok(professionalFormattingRequests.some((requests) => requests.some((request) => request.repeatCell?.range?.endColumnIndex === 3 && request.repeatCell?.cell?.userEnteredFormat?.textFormat?.fontSize === 12)));
-    assert.ok(professionalFormattingRequests.some((requests) => requests.some((request) => request.repeatCell?.range?.endColumnIndex === 26 && request.repeatCell?.cell?.userEnteredFormat?.textFormat?.fontSize === 12)));
-    assert.match(dateTabTitle, /^\d{4}-\d{2}-\d{2}$/);
+    assert.ok(professionalFormattingRequests.some((requests) => requests.some((request) => request.repeatCell?.range?.endColumnIndex === 24 && request.repeatCell?.cell?.userEnteredFormat?.textFormat?.fontSize === 12)));
+    assert.match(dateTabTitle, /^Site Check \d{4}-\d{2}-\d{2}$/);
     assert.deepEqual(sheetWrites[1].body.values, [
       ['Website URL', 'Status', 'Issue'],
       ['https://example.com', 'Site OK', '']
     ]);
-    assert.equal(initialDomainTable.body.values[1][3], 'Not checked');
 
     await syncWebsiteStatusToSheet({ name: 'Example', url: 'https://example.com', sortOrder: 0 }, {
       homepage,
       desktop: { contact: { status: 'missing' } },
       mobile: {}
     });
-    const updatedSiteRow = findSheetWrite(({ url, body }) => url.includes(`'${dateTabTitle}'!A2:C2`) && body.values[0]?.[1] === 'Issue found');
+    const updatedSiteRow = findSheetWrite(({ url, body }) => url.includes(`'${dateTabTitle.replace(/ /g, '%20')}'!A2:C2`) && body.values[0]?.[1] === 'Issue found');
     assert.ok(updatedSiteRow);
     assert.deepEqual(updatedSiteRow.body.values, [['https://example.com', 'Issue found', 'Desktop Contact: Not found']]);
-    const updatedDomainSiteRow = findSheetWrite(({ url, body }) => url.includes(`'Domain%20%26%20Hosting%20${dateTabTitle}'!A2:C2`) && body.values[0]?.[1] === 'Issue found');
-    assert.ok(updatedDomainSiteRow);
-    assert.deepEqual(updatedDomainSiteRow.body.values, [['https://example.com', 'Issue found', 'Desktop Contact: Not found']]);
+    const updatedDomainSiteRow = findSheetWrite(({ url, body }) =>
+      url.includes("'Domain%20%26%20Hosting")
+      && url.includes('!A2:C2')
+      && body.values[0]?.[1] === 'Issue found'
+    );
+    assert.equal(updatedDomainSiteRow, undefined);
 
     const trafficSheet = await createResultsSheet([{
       name: 'Example',
@@ -345,11 +459,7 @@ test('creates a results sheet and updates completed check rows', async () => {
       spreadsheetUrl: 'https://docs.google.com/spreadsheets/d/traffic-sheet/edit'
     }), /must use separate spreadsheets/);
 
-    const syncedTrafficReport = await syncTrafficReportToSheet({
-      name: 'Example',
-      url: 'https://example.com',
-      sortOrder: 0
-    }, {
+    const trafficReport = {
       analyticsStartDate: '2024-04-01',
       analyticsEndDate: '2024-04-30',
       analytics: { sessions: 12, users: 8, pageViews: 30, engagementRate: 0.75 },
@@ -358,9 +468,86 @@ test('creates a results sheet and updates completed check rows', async () => {
       searchConsoleEndDate: '2024-04-30',
       searchConsole: { clicks: 4, impressions: 20, ctr: 0.2, position: 3 },
       searchConsoleError: 'Partial data'
-    });
-    assert.equal(syncedTrafficReport, 'https://docs.google.com/spreadsheets/d/traffic-sheet/edit#gid=1');
-    assert.equal(storedSettings.get('googleSheets:trafficOutputSpreadsheetUrl'), syncedTrafficReport);
+    };
+    const queueDate = new Date();
+    const queuedTrafficReport = await queueTrafficReportToSheet({
+      _id: 'traffic-site-1',
+      name: 'Example',
+      url: 'https://example.com',
+      sortOrder: 0
+    }, trafficReport, queueDate);
+    assert.equal(queuedTrafficReport.spreadsheetUrl, trafficSheet.spreadsheetUrl);
+    await queueTrafficReportToSheet({
+      _id: 'traffic-site-2',
+      name: 'Example Two',
+      url: 'https://example.org',
+      sortOrder: 1
+    }, trafficReport, queueDate);
+    assert.equal(trafficSyncJobs.length, 2);
+
+    const syncedTrafficReports = await syncPendingTrafficSheetRows(queueDate);
+    assert.deepEqual(syncedTrafficReports, { claimed: 2, synced: 2, failed: 0, errors: [] });
+    assert.equal(trafficSyncJobs.length, 0);
+    assert.equal(trafficBatchWrites.length, 1);
+    assert.equal(trafficBatchWrites[0].data.length, 2);
+    assert.equal(trafficBatchWrites[0].data[0].range, `'${trafficTabTitle}'!A2:AB2`);
+    assert.equal(trafficBatchWrites[0].data[1].range, `'${trafficTabTitle}'!A3:AB3`);
+    assert.deepEqual(trafficBatchWrites[0].data[0].values, [[
+      'https://example.com', '2024-04-01', '2024-04-30', 12, 8, '', 30, '', '', '', '',
+      0.75, '', '', '2024-04-01', '2024-04-30', 4, 20, 0.2, 3, '', '[{"name":"Organic Search","sessions":10}]',
+      '', '', '', '', '', 'Partial data'
+    ]]);
+
+    const retryQueued = await queueTrafficReportToSheet({
+      _id: 'traffic-site-3',
+      name: 'Example Three',
+      url: 'https://example.net',
+      sortOrder: 2
+    }, trafficReport, queueDate);
+    assert.ok(retryQueued);
+    failTrafficBatchWrite = true;
+    const failedTrafficSync = await syncPendingTrafficSheetRows(queueDate);
+    assert.deepEqual(failedTrafficSync, { claimed: 1, synced: 0, failed: 1, errors: [{ tabTitle: trafficSyncJobs[0].tabTitle, count: 1, error: trafficSyncJobs[0].lastError }] });
+    assert.equal(trafficSyncJobs[0].status, 'queued');
+    assert.match(trafficSyncJobs[0].lastError, /Quota exceeded/);
+    assert.ok(trafficSyncJobs[0].retryAt.getTime() >= queueDate.getTime() + 30_000);
+    failTrafficBatchWrite = false;
+    const retriedTrafficSync = await syncPendingTrafficSheetRows(new Date(trafficSyncJobs[0].retryAt.getTime() + 1));
+    assert.deepEqual(retriedTrafficSync, { claimed: 1, synced: 1, failed: 0, errors: [] });
+    assert.equal(trafficSyncJobs.length, 0);
+
+    const laterQueueDate = new Date(queueDate.getTime() + 48 * 60 * 60 * 1000);
+    await queueTrafficReportToSheet({
+      _id: 'traffic-site-4',
+      name: 'Example Four',
+      url: 'https://example-four.example',
+      sortOrder: 3
+    }, trafficReport, queueDate);
+    await queueTrafficReportToSheet({
+      _id: 'traffic-site-5',
+      name: 'Example Five',
+      url: 'https://example-five.example',
+      sortOrder: 4
+    }, trafficReport, laterQueueDate);
+    const firstTabSync = await syncPendingTrafficSheetRows(queueDate);
+    assert.deepEqual(firstTabSync, { claimed: 1, synced: 1, failed: 0, errors: [] });
+    assert.equal(trafficSyncJobs.length, 1);
+    const secondTabSync = await syncPendingTrafficSheetRows(laterQueueDate);
+    assert.deepEqual(secondTabSync, { claimed: 1, synced: 1, failed: 0, errors: [] });
+    assert.equal(trafficSyncJobs.length, 0);
+
+    includeUnorderedTrafficRows = true;
+    await queueTrafficReportToSheet({
+      _id: 'traffic-site-unordered',
+      name: 'Unordered',
+      url: 'https://unordered.example',
+      sortOrder: null
+    }, trafficReport, queueDate);
+    const unorderedTrafficSync = await syncPendingTrafficSheetRows(queueDate);
+    assert.deepEqual(unorderedTrafficSync, { claimed: 1, synced: 1, failed: 0, errors: [] });
+    assert.equal(trafficBatchWrites[trafficBatchWrites.length - 1].data[0].range, `'${trafficTabTitle}'!A3:AB3`);
+
+    assert.equal(storedSettings.get('googleSheets:trafficOutputSpreadsheetUrl'), 'https://docs.google.com/spreadsheets/d/traffic-sheet/edit#gid=1');
     assert.match(trafficTabTitle, /^Traffic \d{4}-\d{2}-\d{2}$/);
     assert.equal(legacyTrafficNameColumnRemoved, true);
     const trafficHeaderWrite = findSheetWrite(({ url, body }) => url.includes(`'${trafficTabTitle.replace(' ', '%20')}'!A1:AB1`) && body.values[0]?.length === 28);
@@ -378,13 +565,6 @@ test('creates a results sheet and updates completed check rows', async () => {
     assert.ok(trafficFormattingRequests.some((request) => request.addBanding));
     assert.ok(trafficFormattingRequests.some((request) => request.setBasicFilter));
     assert.ok(trafficFormattingRequests.some((request) => request.repeatCell?.cell?.userEnteredFormat?.numberFormat?.pattern === '#,##0'));
-    const trafficReportWrite = findSheetWrite(({ url }) => url.includes(`'${trafficTabTitle.replace(' ', '%20')}'!A2:AB2`));
-    assert.ok(trafficReportWrite);
-    assert.deepEqual(trafficReportWrite.body.values, [[
-      'https://example.com', '2024-04-01', '2024-04-30', 12, 8, '', 30, '', '', '', '',
-      0.75, '', '', '2024-04-01', '2024-04-30', 4, 20, 0.2, 3, '', '[{"name":"Organic Search","sessions":10}]',
-      '', '', '', '', '', 'Partial data'
-    ]]);
 
     const updated = await createResultsSheet([{
       name: 'Example',
@@ -396,14 +576,15 @@ test('creates a results sheet and updates completed check rows', async () => {
     assert.equal(updated.spreadsheetUrl, created.spreadsheetUrl);
     assert.equal(spreadsheetCreates, 1);
     assert.equal(sheetClears.length, 5);
-    const refreshedSiteTable = findSheetWrite(({ url, body }) => url.includes(`'${dateTabTitle}'!A1:C2`) && body.values[1]?.[1] === 'Issue found');
+    const refreshedSiteTable = findSheetWrite(({ url, body }) => url.includes(`'${dateTabTitle.replace(/ /g, '%20')}'!A1:C2`) && body.values[1]?.[1] === 'Issue found');
     assert.ok(refreshedSiteTable);
     assert.deepEqual(refreshedSiteTable.body.values, [
       ['Website URL', 'Status', 'Issue'],
       ['https://example.com', 'Issue found', 'Desktop Contact: Not found']
     ]);
 
-    hasDateTab = false;
+    dateTabTitle = dateTabTitle.replace(/^Site Check /, '');
+    hasDateTab = true;
     const selectedExisting = await createResultsSheet([{
       name: 'Example',
       url: 'https://example.com',
@@ -416,9 +597,10 @@ test('creates a results sheet and updates completed check rows', async () => {
     assert.equal(selectedExisting.created, false);
     assert.equal(selectedExisting.spreadsheetUrl, `https://docs.google.com/spreadsheets/d/existing-sheet/edit#gid=${dateTabSheetId}`);
     assert.equal(selectedExisting.domainSpreadsheetUrl, 'https://docs.google.com/spreadsheets/d/existing-sheet/edit#gid=10');
-    assert.equal(legacyDomainIssueColumnInserted, true);
-    assert.deepEqual(dateTabAddRequests, [dateTabTitle]);
-    const existingSiteTable = findSheetWrite(({ url, body }) => url.includes(`'${dateTabTitle}'!A1:C2`) && body.values[1]?.[1] === 'Site OK');
+    assert.equal(domainSiteColumnsRemoved, true);
+    assert.equal(dateTabRenamed, true);
+    assert.deepEqual(dateTabAddRequests, []);
+    const existingSiteTable = findSheetWrite(({ url, body }) => url.includes(`'${dateTabTitle.replace(/ /g, '%20')}'!A1:C2`) && body.values[1]?.[1] === 'Site OK');
     assert.ok(existingSiteTable);
     assert.deepEqual(existingSiteTable.body.values, [
       ['Website URL', 'Status', 'Issue'],
@@ -430,7 +612,7 @@ test('creates a results sheet and updates completed check rows', async () => {
       desktop: { contact: { status: 'missing' } },
       mobile: {}
     });
-    const existingSiteRow = findSheetWrite(({ url, body }) => url.includes(`spreadsheets/existing-sheet/values/'${dateTabTitle}'!A2:C2`) && body.values[0]?.[1] === 'Issue found');
+    const existingSiteRow = findSheetWrite(({ url, body }) => url.includes(`spreadsheets/existing-sheet/values/'${dateTabTitle.replace(/ /g, '%20')}'!A2:C2`) && body.values[0]?.[1] === 'Issue found');
     assert.ok(existingSiteRow);
     assert.deepEqual(existingSiteRow.body.values, [['https://example.com', 'Issue found', 'Desktop Contact: Not found']]);
 
@@ -456,6 +638,7 @@ test('creates a results sheet and updates completed check rows', async () => {
     assert.equal(storedSettings.get('googleSheets:domainSpreadsheetId'), 'existing-sheet');
     const domainReportRow = findSheetWrite(({ url, body }) => url.includes('Domain%20%26%20Hosting') && body.values[0]?.[7] === 'Example Host');
     assert.ok(domainReportRow);
+    assert.match(domainReportRow.url, /!B2:X2/);
     assert.equal(domainReportRow.body.values[0][0], 'Checked');
     assert.equal(domainReportRow.body.values[0][21], '');
 
@@ -479,10 +662,9 @@ test('creates a results sheet and updates completed check rows', async () => {
     assert.equal(domainSync.rows, 1);
     const domainTableWrite = sheetWrites[sheetWrites.length - 1];
     assert.equal(domainTableWrite.body.values[1][0], 'https://example.com');
-    assert.equal(domainTableWrite.body.values[1][1], 'Issue found');
-    assert.equal(domainTableWrite.body.values[1][2], 'Desktop Contact: Not found');
-    assert.equal(domainTableWrite.body.values[1][4], 'SSL certificate expires in 30 days');
-    assert.equal(domainTableWrite.body.values[1][10], 'Example Host');
+    assert.equal(domainTableWrite.body.values[1][1], 'Checked');
+    assert.equal(domainTableWrite.body.values[1][2], 'SSL certificate expires in 30 days');
+    assert.equal(domainTableWrite.body.values[1][8], 'Example Host');
 
     await disableGoogleSheetSync();
     const recreatedSync = await createResultsSheet([{
@@ -501,7 +683,15 @@ test('creates a results sheet and updates completed check rows', async () => {
     assert.equal(trafficSpreadsheetCreates, 1);
     assert.ok(storedSettings.has('googleSheets:spreadsheetId'));
 
+    await queueTrafficReportToSheet({
+      _id: 'traffic-site-pending-disable',
+      name: 'Pending',
+      url: 'https://pending.example',
+      sortOrder: 2
+    }, trafficReport);
+    assert.equal(trafficSyncJobs.length, 1);
     await disableGoogleSheetSync('traffic');
+    assert.equal(trafficSyncJobs.length, 0);
     assert.equal(storedSettings.has('googleSheets:trafficOutputSpreadsheetId'), false);
     assert.equal(storedSettings.get('googleSheets:lastTrafficOutputSpreadsheetId'), 'created-traffic-sheet');
     assert.ok(storedSettings.has('googleSheets:spreadsheetId'));
@@ -525,5 +715,8 @@ test('creates a results sheet and updates completed check rows', async () => {
     Setting.findOneAndUpdate = previousFindOneAndUpdate;
     Setting.deleteMany = previousDeleteMany;
     Website.find = previousWebsiteFind;
+    TrafficSheetSync.findOneAndUpdate = previousTrafficSheetSync.findOneAndUpdate;
+    TrafficSheetSync.deleteMany = previousTrafficSheetSync.deleteMany;
+    TrafficSheetSync.updateMany = previousTrafficSheetSync.updateMany;
   }
 });
