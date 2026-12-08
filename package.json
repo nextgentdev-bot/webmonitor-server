@@ -8,7 +8,7 @@
     "start": "node src/index.js",
     "worker": "node src/worker.js",
     "build": "npm run check",
-    "check": "node --check src/index.js && node --check src/worker.js && node --check src/monitor.js && node --check src/google-sheets.js && node --check src/google-traffic.js && node --check src/traffic-queue.js && node --check src/check-options.js && node --check src/domain-info.js && node --check src/domain-queue.js && node --check src/spreadsheet-import.js",
+    "check": "node --check src/index.js && node --check src/worker.js && node --check src/monitor.js && node --check src/google-sheets.js && node --check src/google-traffic.js && node --check src/traffic-queue.js && node --check src/check-options.js && node --check src/domain-info.js && node --check src/domain-expiry-email.js && node --check src/domain-queue.js && node --check src/spreadsheet-import.js",
     "test": "node --test"
   },
   "dependencies": {

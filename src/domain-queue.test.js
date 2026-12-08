@@ -1,7 +1,35 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DomainRun, Website } from './models.js';
-import { cancelDomainRun, enqueueDomainRun } from './domain-queue.js';
+import { cancelDomainRun, domainQueueInternals, enqueueDomainRun } from './domain-queue.js';
+
+test('records useful first-snapshot and monitored-change history entries', () => {
+  const { domainChanges } = domainQueueInternals;
+  assert.deepEqual(domainChanges(null, {}), ['Initial public lookup recorded']);
+
+  const previous = {
+    registrar: 'Example Registrar',
+    expiresAt: '2027-01-01T00:00:00Z',
+    dns: { ipv4: ['192.0.2.1', '192.0.2.2'], ipv6: [], nameservers: ['ns1.example.test'], spf: 'v=spf1 -all', dnssec: { enabled: true } },
+    nameservers: ['ns1.example.test'],
+    ssl: { fingerprint256: 'old-cert' }
+  };
+  const current = {
+    registrar: 'Example Registrar',
+    expiresAt: previous.expiresAt,
+    dns: { ipv4: ['192.0.2.2', '192.0.2.1'], ipv6: [], nameservers: ['ns1.example.test'], spf: 'v=spf1 -all', dnssec: { enabled: true } },
+    nameservers: ['ns1.example.test'],
+    ssl: { fingerprint256: 'old-cert' }
+  };
+  assert.deepEqual(domainChanges(previous, current), []);
+
+  current.dns.ipv4 = ['192.0.2.3'];
+  current.ssl.fingerprint256 = 'new-cert';
+  assert.deepEqual(domainChanges(previous, current), [
+    'IPv4 addresses: 192.0.2.1, 192.0.2.2 -> 192.0.2.3',
+    'SSL certificate: old-cert -> new-cert'
+  ]);
+});
 
 test('enqueues only marked websites for a selected domain run', async (t) => {
   const originals = {

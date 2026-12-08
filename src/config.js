@@ -33,5 +33,7 @@ export const config = {
   instantAlertsDefault: bool('INSTANT_ALERTS', true),
   telegramBotToken: process.env.TELEGRAM_BOT_TOKEN || '',
   telegramChatId: process.env.TELEGRAM_CHAT_ID || '',
+  resendApiKey: process.env.RESEND_API_KEY || '',
+  domainExpiryEmailTo: process.env.DOMAIN_EXPIRY_EMAIL_TO || process.env.EMAIL_TO || '',
   smtp: { host: process.env.SMTP_HOST || '', port: number('SMTP_PORT', 587), secure: bool('SMTP_SECURE', false), user: process.env.SMTP_USER || '', pass: process.env.SMTP_PASS || '', from: process.env.EMAIL_FROM || '', to: process.env.EMAIL_TO || '' }
 };

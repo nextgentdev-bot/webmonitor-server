@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { domainInfoInternals, isPublicIp } from './domain-info.js';
 
-const { domainCandidates, eventDate, getDaysRemaining, isIpInRange, lookupDomainRdap, lookupIpRdap, registrarName, resolveAddressRecord } = domainInfoInternals;
+const { domainCandidates, eventDate, getDaysRemaining, isIpInRange, lookupDomainRdap, lookupIpRdap, parseDsResponse, registrarName, resolveAddressRecord, validateSpfRecord } = domainInfoInternals;
 
 test('tries hostname then parent domains for RDAP registration data', () => {
   assert.deepEqual(domainCandidates('shop.example.co.uk'), ['shop.example.co.uk', 'example.co.uk']);
@@ -118,4 +118,26 @@ test('calculates remaining days and excludes non-public IP ranges', () => {
   assert.equal(isPublicIp('127.0.0.1'), false);
   assert.equal(isPublicIp('::1'), false);
   assert.equal(isPublicIp('2606:4700:4700::1111'), true);
+});
+
+test('parses DNS-over-HTTPS DS answers without treating an unsigned domain as an error', () => {
+  assert.deepEqual(parseDsResponse({
+    Status: 0,
+    AD: true,
+    Answer: [
+      { type: 43, data: '12345 13 2 ABCDEF', TTL: 300 },
+      { type: 1, data: '192.0.2.1', TTL: 60 }
+    ]
+  }), {
+    records: [{ value: '12345 13 2 ABCDEF', ttl: 300 }],
+    validated: true
+  });
+  assert.deepEqual(parseDsResponse({ Status: 3 }), { records: [], validated: false });
+  assert.throws(() => parseDsResponse({ Status: 2 }), /response status 2/);
+});
+
+test('validates common SPF syntax and rejects malformed IP mechanisms', () => {
+  assert.deepEqual(validateSpfRecord('v=spf1 include:_spf.example.test ip4:192.0.2.0/24 -all'), []);
+  assert.deepEqual(validateSpfRecord('v=spf1 ip4:300.0.0.1 all'), ['Invalid IP network: ip4:300.0.0.1.']);
+  assert.deepEqual(validateSpfRecord('spf1 -all'), ['The record must start with v=spf1.']);
 });

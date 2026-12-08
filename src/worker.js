@@ -10,6 +10,7 @@ import { inspectDomainHosting } from './domain-info.js';
 import { inspectGoogleTraffic, refreshGoogleRealtimeUsers } from './google-traffic.js';
 import { monitorWebsite } from './monitor.js';
 import { syncDomainHostingToSheet, syncPendingSheetRows, syncTrafficReportToSheet } from './google-sheets.js';
+import { missingDomainExpiryEmailConfig, sendDueDomainExpiryReminders } from './domain-expiry-email.js';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 let stopping = false;
@@ -165,6 +166,30 @@ async function main() {
 	};
 	scheduleDailyTraffic();
 	const dailyTraffic = setInterval(scheduleDailyTraffic, 60000);
+	let domainExpiryReminder;
+	const missingEmailConfig = missingDomainExpiryEmailConfig();
+	if (missingEmailConfig.length) {
+		console.warn(`Domain expiry email reminders are disabled; configure ${missingEmailConfig.join(', ')}.`);
+	} else {
+		let sendingDomainExpiryReminders = false;
+		const sendDomainExpiryReminders = async () => {
+			if (sendingDomainExpiryReminders) return;
+			sendingDomainExpiryReminders = true;
+			try {
+				const result = await sendDueDomainExpiryReminders();
+				if (result.sent) console.log(`Sent ${result.sent} domain expiry reminder email${result.sent === 1 ? '' : 's'}.`);
+				for (const issue of result.errors) {
+					console.error(`Domain expiry reminder failed for ${issue.domain}${issue.stage ? ` (${issue.stage})` : ''}: ${issue.error}`);
+				}
+			} catch (error) {
+				console.error('Unable to process domain expiry reminders:', error);
+			} finally {
+				sendingDomainExpiryReminders = false;
+			}
+		};
+		sendDomainExpiryReminders();
+		domainExpiryReminder = setInterval(sendDomainExpiryReminders, 60000);
+	}
 	let realtimeTrafficRefreshing = false;
 	const refreshRealtimeTraffic = async () => {
 		if (realtimeTrafficRefreshing) return;
@@ -233,6 +258,7 @@ async function main() {
 		clearInterval(heartbeat);
 		clearInterval(recovery);
 		clearInterval(dailyTraffic);
+		clearInterval(domainExpiryReminder);
 		clearInterval(realtimeTraffic);
 		clearInterval(sheetSync);
 		await updateWorkerHeartbeat('offline');

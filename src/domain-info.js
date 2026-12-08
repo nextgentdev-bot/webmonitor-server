@@ -1,4 +1,6 @@
+import http from 'node:http';
 import dns from 'node:dns/promises';
+import https from 'node:https';
 import { isIP } from 'node:net';
 import tls from 'node:tls';
 
@@ -124,6 +126,29 @@ function resolveDns(method, hostname, ...args) {
   });
 }
 
+function validateSpfRecord(record) {
+  const issues = [];
+  const tokens = record.trim().split(/\s+/);
+  if (!/^v=spf1$/i.test(tokens[0] || '')) return ['The record must start with v=spf1.'];
+  let allCount = 0;
+  for (const token of tokens.slice(1)) {
+    const term = token.replace(/^[+?~-]/, '');
+    if (/^all$/i.test(term)) allCount += 1;
+    else if (/^(?:include|exists|redirect|exp):\S+$/i.test(term)) continue;
+    else if (/^(?:a|mx|ptr)(?::[^/\s]+)?(?:\/\d{1,3})?(?:\/\/\d{1,3})?$/i.test(term)) continue;
+    else if (/^ip4:/i.test(term) || /^ip6:/i.test(term)) {
+      const [address, prefix, ...extra] = term.slice(4).split('/');
+      const family = /^ip4:/i.test(term) ? 4 : 6;
+      const maxPrefix = family === 4 ? 32 : 128;
+      if (extra.length || isIP(address) !== family || (prefix !== undefined && (!/^\d+$/.test(prefix) || Number(prefix) > maxPrefix))) {
+        issues.push(`Invalid IP network: ${term}.`);
+      }
+    } else issues.push(`Unrecognized SPF mechanism: ${token}.`);
+  }
+  if (allCount > 1) issues.push('The all mechanism appears more than once.');
+  return issues;
+}
+
 async function resolveAddressRecord(method, hostname, family, warnings, resolver = dns) {
   try {
     return await resolveDns(resolver[method].bind(resolver), hostname);
@@ -138,6 +163,18 @@ async function resolveAddressRecord(method, hostname, family, warnings, resolver
   }
 }
 
+async function resolveAddressRecords(method, hostname, family, warnings) {
+  try {
+    const records = await resolveDns(dns[method].bind(dns), hostname, { ttl: true });
+    return records.map((record) => typeof record === 'string'
+      ? { address: record, ttl: null }
+      : { address: record.address, ttl: Number.isFinite(record.ttl) ? record.ttl : null });
+  } catch {
+    const addresses = await resolveAddressRecord(method, hostname, family, warnings);
+    return addresses.map((address) => ({ address, ttl: null }));
+  }
+}
+
 async function resolveRecord(method, hostname, warnings) {
   try {
     return await resolveDns(dns[method].bind(dns), hostname);
@@ -147,20 +184,92 @@ async function resolveRecord(method, hostname, warnings) {
   }
 }
 
+function parseDsResponse(data) {
+  if (![0, 3].includes(data.Status)) throw new Error(`DNS-over-HTTPS returned response status ${data.Status}.`);
+  const records = (data.Answer || [])
+    .filter((answer) => answer.type === 43 && typeof answer.data === 'string')
+    .map((answer) => ({ value: answer.data, ttl: Number.isFinite(answer.TTL) ? answer.TTL : null }));
+  return { records, validated: Boolean(data.AD) };
+}
+
+async function lookupDsRecords(hostname, warnings) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), dnsTimeoutMs);
+  const endpoint = new URL('https://cloudflare-dns.com/dns-query');
+  endpoint.searchParams.set('name', hostname);
+  endpoint.searchParams.set('type', 'DS');
+  try {
+    const response = await fetch(endpoint, {
+      headers: { accept: 'application/dns-json' },
+      signal: controller.signal
+    });
+    if (!response.ok) throw new Error(`DNS-over-HTTPS returned HTTP ${response.status}.`);
+    return parseDsResponse(await response.json());
+  } catch (error) {
+    warnings.push(`DNSSEC lookup: ${error.message}`);
+    return { records: [], validated: false };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 async function resolveRecords(hostname, warnings) {
-  const [a, aaaa, ns, mx, txt] = await Promise.all([
-    resolveAddressRecord('resolve4', hostname, 4, warnings),
-    resolveAddressRecord('resolve6', hostname, 6, warnings),
+  const dkimSelectors = ['google', 'selector1', 'selector2', 'default', 's1', 's2', 'k1', 'mail', 'dkim', 'smtp'];
+  const [a, aaaa, ns, mx, txt, cname, caa, ds, dmarcTxt, dkimRecords] = await Promise.all([
+    resolveAddressRecords('resolve4', hostname, 4, warnings),
+    resolveAddressRecords('resolve6', hostname, 6, warnings),
     resolveRecord('resolveNs', hostname, warnings),
     resolveRecord('resolveMx', hostname, warnings),
-    resolveRecord('resolveTxt', hostname, warnings)
+    resolveRecord('resolveTxt', hostname, warnings),
+    resolveRecord('resolveCname', hostname, warnings),
+    resolveRecord('resolveCaa', hostname, warnings),
+    lookupDsRecords(hostname, warnings),
+    resolveRecord('resolveTxt', `_dmarc.${hostname}`, warnings),
+    Promise.all(dkimSelectors.map(async (selector) => ({
+      selector,
+      records: await resolveRecord('resolveTxt', `${selector}._domainkey.${hostname}`, warnings)
+    })))
   ]);
+  const txtRecords = txt.map((record) => record.join('')).filter(Boolean);
+  const spfRecords = txtRecords.filter((record) => /^v=spf1(?:\s|$)/i.test(record));
+  const spfIssues = spfRecords.length === 1
+    ? validateSpfRecord(spfRecords[0])
+    : spfRecords.length === 0 ? [] : ['Exactly one SPF record should be published.'];
+  const dmarcRecords = dmarcTxt.map((record) => record.join('')).filter(Boolean);
+  const dmarcRecord = dmarcRecords.find((record) => /^v=DMARC1(?:\s*;|$)/i.test(record)) || null;
+  const dmarcPolicyValue = dmarcRecord?.match(/(?:^|;)\s*p\s*=\s*([^;]+)/i)?.[1]?.trim().toLowerCase() || null;
+  const dmarcPolicy = ['none', 'quarantine', 'reject'].includes(dmarcPolicyValue) ? dmarcPolicyValue : null;
+  const discoveredDkim = dkimRecords.filter(({ records }) => records.length > 0).map(({ selector }) => selector);
+  const mailExchangers = await Promise.all(mx.map(async ({ exchange, priority }) => {
+    if (exchange === '.') return { exchange, priority, reachable: false, addresses: [] };
+    const [mailIpv4, mailIpv6] = await Promise.all([
+      resolveAddressRecords('resolve4', exchange, 4, warnings),
+      resolveAddressRecords('resolve6', exchange, 6, warnings)
+    ]);
+    const addresses = [...mailIpv4, ...mailIpv6].map(({ address }) => address);
+    return { exchange, priority, reachable: addresses.length > 0, addresses };
+  }));
   return {
-    ipv4: a,
-    ipv6: aaaa,
+    ipv4: a.map(({ address }) => address),
+    ipv6: aaaa.map(({ address }) => address),
+    addressRecords: { ipv4: a, ipv6: aaaa },
     nameservers: ns,
-    mailExchangers: mx.map(({ exchange, priority }) => ({ exchange, priority })).sort((first, second) => first.priority - second.priority),
-    spf: txt.flat().find((record) => record.toLowerCase().startsWith('v=spf1')) || null
+    mailExchangers: mailExchangers.sort((first, second) => first.priority - second.priority),
+    cname,
+    caa,
+    ds: ds.records,
+    dnssec: { enabled: ds.records.length > 0, validated: ds.validated, dsRecords: ds.records },
+    spf: spfRecords[0] || null,
+    spfValid: spfRecords.length === 1 && spfIssues.length === 0,
+    spfRecordCount: spfRecords.length,
+    spfIssues,
+    dmarc: {
+      record: dmarcRecord,
+      valid: Boolean(dmarcRecord && dmarcPolicy && dmarcRecords.length === 1),
+      policy: dmarcPolicy,
+      recordCount: dmarcRecords.length
+    },
+    dkim: { checkedSelectors: dkimSelectors, discoveredSelectors: discoveredDkim }
   };
 }
 
@@ -258,13 +367,20 @@ function getCertificate(hostname, address) {
     });
     const timeout = setTimeout(() => socket.destroy(new Error('TLS lookup timed out.')), tlsTimeoutMs);
     socket.once('secureConnect', () => {
-      const certificate = socket.getPeerCertificate();
+      const certificate = socket.getPeerCertificate(true);
       const result = certificate?.valid_to ? {
         issuer: certificate.issuer?.O || certificate.issuer?.CN || null,
         validFrom: certificate.valid_from || null,
         validTo: certificate.valid_to,
         daysRemaining: getDaysRemaining(new Date(certificate.valid_to).toISOString()),
-        authorized: socket.authorized
+        authorized: socket.authorized,
+        authorizationError: socket.authorizationError ? String(socket.authorizationError) : null,
+        hostnameMatches: !tls.checkServerIdentity(hostname, certificate),
+        subjectAltNames: certificate.subjectaltname || null,
+        fingerprint256: certificate.fingerprint256 || null,
+        chainLength: certificateChainLength(certificate),
+        protocol: socket.getProtocol() || null,
+        cipher: socket.getCipher()?.name || null
       } : null;
       clearTimeout(timeout);
       socket.end();
@@ -275,6 +391,54 @@ function getCertificate(hostname, address) {
       reject(error);
     });
   });
+}
+
+function certificateChainLength(certificate) {
+  const seen = new Set();
+  let current = certificate;
+  while (current?.fingerprint256 && !seen.has(current.fingerprint256) && seen.size < 20) {
+    seen.add(current.fingerprint256);
+    current = current.issuerCertificate;
+  }
+  return seen.size || null;
+}
+
+function requestHeaders(protocol, hostname, address) {
+  const transport = protocol === 'https:' ? https : http;
+  const port = protocol === 'https:' ? 443 : 80;
+  const hostHeader = isIP(hostname) === 6 ? `[${hostname}]` : hostname;
+  return new Promise((resolve, reject) => {
+    const request = transport.request({
+      hostname,
+      port,
+      method: 'HEAD',
+      path: '/',
+      agent: false,
+      headers: { host: hostHeader },
+      lookup: (_name, options, callback) => options?.all
+        ? callback(null, [{ address, family: isIP(address) }])
+        : callback(null, address, isIP(address)),
+      ...(protocol === 'https:' ? { servername: isIP(hostname) ? undefined : hostname, rejectUnauthorized: false } : {})
+    }, (response) => {
+      const result = { statusCode: response.statusCode || null, headers: response.headers };
+      response.resume();
+      response.once('end', () => resolve(result));
+      response.once('error', reject);
+    });
+    request.setTimeout(tlsTimeoutMs, () => request.destroy(new Error(`${protocol.slice(0, -1).toUpperCase()} header lookup timed out.`)));
+    request.once('error', reject);
+    request.end();
+  });
+}
+
+function detectCdn(hosting, nameservers = [], cnames = []) {
+  const providers = [
+    'cloudflare', 'cloudfront', 'fastly', 'akamai', 'bunny', 'imperva',
+    'incapsula', 'sucuri', 'cachefly', 'edgecast', 'stackpath'
+  ];
+  const evidence = [hosting?.provider, ...nameservers, ...cnames].filter(Boolean);
+  const matches = [...new Set(evidence.filter((value) => providers.some((provider) => value.toLowerCase().includes(provider))))];
+  return { likely: matches.length > 0, evidence: matches };
 }
 
 export async function inspectDomainHosting(url) {
@@ -294,14 +458,35 @@ export async function inspectDomainHosting(url) {
     warnings.push(`Hosting network lookup: ${error.message}`);
     return null;
   }) : null;
-  const certificate = await getCertificate(hostname, publicAddress).catch((error) => {
-    warnings.push(`SSL certificate lookup: ${error.message}`);
-    return null;
-  });
+  const [certificate, httpsHeaders, httpHeaders] = await Promise.all([
+    getCertificate(hostname, publicAddress).catch((error) => {
+      warnings.push(`SSL certificate lookup: ${error.message}`);
+      return null;
+    }),
+    publicAddress ? requestHeaders('https:', hostname, publicAddress).catch((error) => {
+      warnings.push(`HTTPS security-header lookup: ${error.message}`);
+      return null;
+    }) : null,
+    publicAddress ? requestHeaders('http:', hostname, publicAddress).catch((error) => {
+      warnings.push(`HTTP redirect lookup: ${error.message}`);
+      return null;
+    }) : null
+  ]);
   const domainData = domainLookup?.data;
   const expiresAt = eventDate(domainData, 'expiration');
   const registeredAt = eventDate(domainData, 'registration');
   const nameservers = (domainData?.nameservers || []).map((server) => server.ldhName).filter(Boolean);
+  const domainStatuses = Array.isArray(domainData?.status) ? domainData.status : [];
+  const registryLink = domainData?.links?.find((link) => link.rel === 'self' && /^https?:\/\//i.test(link.href || ''))?.href || null;
+  const hsts = httpsHeaders?.headers?.['strict-transport-security'] || null;
+  const httpLocation = httpHeaders?.headers?.location;
+  const hostnameForUrl = isIP(hostname) === 6 ? `[${hostname}]` : hostname;
+  let redirectsToHttps = false;
+  if (httpLocation) {
+    try { redirectsToHttps = new URL(httpLocation, `http://${hostnameForUrl}`).protocol === 'https:' } catch (error) {
+      warnings.push(`HTTP redirect lookup: invalid location header: ${error.message}`);
+    }
+  }
   if (!domainLookup) warnings.push('Public domain registration data was not available.');
   else if (!expiresAt) warnings.push('The registry did not publish an expiry date.');
   if (domainLookup && !registrarName(domainData)) warnings.push('The registrar was not listed in public registration data.');
@@ -313,16 +498,27 @@ export async function inspectDomainHosting(url) {
     hostname,
     domain: domainLookup?.domain || hostname,
     registrar: registrarName(domainData),
+    registryStatuses: domainStatuses,
+    registryLink,
     registeredAt,
     expiresAt,
     daysUntilExpiry: getDaysRemaining(expiresAt),
     nameservers: nameservers.length ? nameservers : records.nameservers,
     dns: records,
     hosting: networkDetails(ipLookup),
+    cdn: detectCdn(networkDetails(ipLookup), records.nameservers, records.cname),
     ssl: certificate,
+    http: { redirectsToHttps: Boolean(redirectsToHttps), statusCode: httpHeaders?.statusCode || null },
+    https: {
+      statusCode: httpsHeaders?.statusCode || null,
+      hsts,
+      hstsMaxAge: hsts?.match(/(?:^|;)\s*max-age=(\d+)/i)?.[1] ? Number(hsts.match(/(?:^|;)\s*max-age=(\d+)/i)[1]) : null,
+      hstsIncludesSubdomains: Boolean(hsts && /(?:^|;)\s*includesubdomains(?:;|$)/i.test(hsts)),
+      hstsPreload: Boolean(hsts && /(?:^|;)\s*preload(?:;|$)/i.test(hsts))
+    },
     warnings,
     checkedAt: new Date().toISOString()
   };
 }
 
-export const domainInfoInternals = { domainCandidates, eventDate, getDaysRemaining, isIpInRange, lookupDomainRdap, lookupIpRdap, registrarName, resolveAddressRecord };
+export const domainInfoInternals = { domainCandidates, eventDate, getDaysRemaining, isIpInRange, lookupDomainRdap, lookupIpRdap, parseDsResponse, registrarName, resolveAddressRecord, validateSpfRecord };

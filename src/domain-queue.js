@@ -1,6 +1,45 @@
 import { DomainRun, Website } from './models.js';
 import { config } from './config.js';
 
+function domainChanges(previous, current) {
+	if (!previous) return ['Initial public lookup recorded'];
+	const normalize = (value) => Array.isArray(value) ? value.map(String).sort() : value ?? null;
+	const format = (value) => {
+		if (value == null) return 'not reported';
+		const text = Array.isArray(value) ? value.length ? value.join(', ') : 'none' : String(value);
+		return text.length > 120 ? `${text.slice(0, 117)}...` : text;
+	};
+	const previousValues = {
+		'Expiry date': previous.expiresAt,
+		'Registrar': previous.registrar,
+		'IPv4 addresses': previous.dns?.ipv4,
+		'IPv6 addresses': previous.dns?.ipv6,
+		'Nameservers': previous.nameservers,
+		'DNSSEC': previous.dns?.dnssec?.enabled,
+		'SPF record': previous.dns?.spf,
+		'DMARC policy': previous.dns?.dmarc?.policy,
+		'CAA records': previous.dns?.caa?.map(({ issue, issuewild }) => `${issue || ''}:${issuewild || ''}`),
+		'SSL certificate': previous.ssl?.fingerprint256 || previous.ssl?.validTo
+	};
+	const currentValues = {
+		'Expiry date': current.expiresAt,
+		'Registrar': current.registrar,
+		'IPv4 addresses': current.dns?.ipv4,
+		'IPv6 addresses': current.dns?.ipv6,
+		'Nameservers': current.nameservers,
+		'DNSSEC': current.dns?.dnssec?.enabled,
+		'SPF record': current.dns?.spf,
+		'DMARC policy': current.dns?.dmarc?.policy,
+		'CAA records': current.dns?.caa?.map(({ issue, issuewild }) => `${issue || ''}:${issuewild || ''}`),
+		'SSL certificate': current.ssl?.fingerprint256 || current.ssl?.validTo
+	};
+	return Object.keys(currentValues).flatMap((label) => {
+		const before = normalize(previousValues[label]);
+		const after = normalize(currentValues[label]);
+		return JSON.stringify(before) === JSON.stringify(after) ? [] : [`${label}: ${format(before)} -> ${format(after)}`];
+	});
+}
+
 export async function enqueueDomainRun({ websiteIds = null } = {}) {
 	const activeRun = await DomainRun.findOne({ status: 'running' }).sort({ startedAt: -1 }).lean();
 	if (activeRun) return { created: false, reason: 'A Domain & Hosting check is already running.', run: activeRun };
@@ -81,17 +120,27 @@ async function finalizeDomainRun(runId, failed) {
 }
 
 export async function completeDomainCheck(website, runId, result) {
+	const checkedAt = new Date();
+	const changes = domainChanges(website.domainHosting?.result, result);
 	const updated = await Website.findOneAndUpdate(
 		{ _id: website._id, 'domainHosting.run': runId, 'domainHosting.status': 'processing' },
-		{ $set: {
-			'domainHosting.status': 'completed',
-			'domainHosting.result': result,
-			'domainHosting.checkedAt': new Date(),
-			'domainHosting.startedAt': null,
-			'domainHosting.lockedAt': null,
-			'domainHosting.lockedBy': '',
-			'domainHosting.error': ''
-		} }
+		{
+			$set: {
+				'domainHosting.status': 'completed',
+				'domainHosting.result': result,
+				'domainHosting.checkedAt': checkedAt,
+				'domainHosting.startedAt': null,
+				'domainHosting.lockedAt': null,
+				'domainHosting.lockedBy': '',
+				'domainHosting.error': ''
+			},
+			$push: {
+				'domainHosting.history': {
+					$each: [{ checkedAt, changes }],
+					$slice: -20
+				}
+			}
+		}
 	);
 	if (!updated) return false;
 	await finalizeDomainRun(runId, false);
@@ -148,3 +197,5 @@ export async function reconcileDomainRuns(runIds) {
 		}
 	}
 }
+
+export const domainQueueInternals = { domainChanges };

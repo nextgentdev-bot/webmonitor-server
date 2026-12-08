@@ -1,3 +1,12 @@
+ATS_ automated tracking system
+
+
+
+
+
+
+
+
 # Web Monitor API on Vercel
 
 ## Vercel project settings
@@ -88,6 +97,21 @@ The dashboard shows whether the worker heartbeat is online. The worker logs each
 The worker checks both the homepage and the contact/news items in desktop and mobile navigation, opening dropdown menus to find hidden links. It recognizes anchors and buttons in navigation areas, including buttons without a URL, and common contact/news labels in multiple languages, including Portuguese, Spanish, French, Arabic, Japanese, Chinese, Greek, and Bengali. It tries both HTTP and HTTPS homepage variants when the site is reachable over either scheme. Slow successful homepages still get desktop/mobile navigation checks; other homepage failures (including timeout, suspension, verification challenge, HTTP errors, blank content, and SSL failure) skip those checks so they are not reported as missing. Browser verification challenges are reported separately. News links pointing to `/category/news/` are ignored without requesting or validating that category page. A missing News navigation issue is reported only when the same-domain `/news` page exists but no News item is found in that navigation. Contact links are checked the same way, including dropdown and mobile menu cases.
 
 The **Domain & Hosting** dashboard tab runs domain lookups through the persistent worker. It uses public RDAP, DNS, IP-network, and TLS data to show registration dates/registrar, expiry, nameservers, DNS records, visible network/provider and country, and SSL certificate dates. The provider and country describe the publicly resolved network and may show a CDN edge rather than the origin host; registration details may be hidden or unavailable for some domain endings. Domain checks are queued separately from website checks. From the Domain & Hosting tab, run a lookup for one site from its action menu, for all sites, or for marked sites. A running domain run can be cancelled from its progress panel; queued lookups stop, and in-progress lookups do not save their result. Marked sites also have bulk pause/resume and delete controls; these manage the websites themselves and do not start Site Checks. The per-site action menu also provides website actions such as opening the site, copying its URL, pausing/resuming monitoring, and deleting it. A domain lookup never starts a Site Check. The latest domain result is also shown in each website's Site Check details. Keep the persistent worker running for these checks to complete.
+
+## Domain expiry reminder emails
+
+Expiry reminders use Resend's email API and the latest **saved** Domain & Hosting result. They are sent at 9:00 AM, 9:00 AM, and 5:00 PM in `DEFAULT_TIMEZONE` (Asia/Dhaka by default): once 7 days before expiry, once 3 days before expiry, and twice on the expiry date. The worker checks once a minute and groups all due domains for the same reminder stage into one summary email. Each domain has its own section with saved registration, DNS, hosting, and SSL details, the latest 20 saved domain/hosting changes, a dashboard link, and a request to renew with the registrar. Delivery status is stored per domain and stage in MongoDB, and a stable Resend idempotency key avoids duplicate sends when retrying the same digest.
+
+Configure these values in the **persistent worker's** environment (not only the Vercel API function):
+
+- `RESEND_API_KEY`: a Resend API key. Keep it private; do not commit it or share it in chat.
+- `EMAIL_FROM`: a sender address on a domain verified in Resend, for example `Web Monitor <alerts@your-verified-domain.com>`.
+- `DOMAIN_EXPIRY_EMAIL_TO`: recipient address; multiple recipients may be comma-separated. If omitted, `EMAIL_TO` is used.
+- `DEFAULT_TIMEZONE`: optional, defaults to `Asia/Dhaka`.
+
+In Resend, add the DNS records it provides and wait until the sending domain is verified. Resend's free plan has sending quotas, so a large number of domains expiring on the same day may be throttled; failed sends are recorded and retried with backoff while their reminder stage is still due. The worker does not initiate domain lookups: run **Domain & Hosting** manually to populate or refresh expiry data. After renewing, run a new lookup so the saved expiry date (and future reminders) reflect the renewal. Until that is done, reminders can still use the old saved date. Browser push notifications are not part of this email integration.
+
+Vercel functions do not run this scheduler. Keep one persistent worker deployment running with the same MongoDB database and the Resend variables above. If email settings are missing, the worker remains online and logs that expiry reminders are disabled.
 
 The dashboard offers separate Site Check and Domain & Hosting actions. Automatic daily checks are disabled; start either check manually from its own tab. Site Checks cover active websites; Domain & Hosting checks cover the full inventory, including paused websites. Their results are stored and updated independently. If a matching run is already in progress, existing work is reused rather than duplicated.
 

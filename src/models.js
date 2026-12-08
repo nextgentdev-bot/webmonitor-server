@@ -56,7 +56,14 @@ const websiteSchema = new mongoose.Schema({
     lockedBy: { type: String, default: '' },
     checkedAt: { type: Date, default: null },
     error: { type: String, default: '' },
-    result: { type: mongoose.Schema.Types.Mixed, default: null }
+    result: { type: mongoose.Schema.Types.Mixed, default: null },
+    history: {
+      type: [{
+        checkedAt: { type: Date, required: true },
+        changes: { type: [String], default: [] }
+      }],
+      default: []
+    }
   },
   traffic: trafficFields(),
   sortOrder: { type: Number, index: true },
@@ -137,6 +144,21 @@ const trafficWebsiteSchema = new mongoose.Schema({
   sortOrder: { type: Number, index: true }
 }, { timestamps: true });
 
+const domainExpiryNotificationSchema = new mongoose.Schema({
+  website: { type: mongoose.Schema.Types.ObjectId, ref: 'Website', required: true },
+  expiryDate: { type: String, required: true },
+  stage: { type: String, enum: ['7-day', '3-day', 'expiry-morning', 'expiry-evening'], required: true },
+  status: { type: String, enum: ['queued', 'sending', 'sent', 'failed'], default: 'queued' },
+  attempts: { type: Number, default: 0 },
+  leaseUntil: { type: Date, default: null },
+  retryAt: { type: Date, default: null },
+  sentAt: { type: Date, default: null },
+  providerMessageId: { type: String, default: '' },
+  lastError: { type: String, default: '' }
+}, { timestamps: true });
+
+domainExpiryNotificationSchema.index({ website: 1, expiryDate: 1, stage: 1 }, { unique: true });
+
 export const Website = mongoose.model('Website', websiteSchema);
 export const TrafficWebsite = mongoose.model('TrafficWebsite', trafficWebsiteSchema, 'traffic_websites');
 export const Check = mongoose.model('Check', checkSchema);
@@ -144,3 +166,4 @@ export const Run = mongoose.model('Run', runSchema);
 export const Setting = mongoose.model('Setting', settingSchema);
 export const DomainRun = mongoose.model('DomainRun', domainRunSchema);
 export const TrafficRun = mongoose.model('TrafficRun', trafficRunSchema);
+export const DomainExpiryNotification = mongoose.model('DomainExpiryNotification', domainExpiryNotificationSchema);
