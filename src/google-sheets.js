@@ -1,10 +1,12 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import { config } from './config.js';
 import { Check, Setting, TrafficSheetSync, TrafficWebsite, Website } from './models.js';
+import { SITE_ISSUE_CATEGORIES, SITE_ISSUE_SHEET_HEADERS, siteIssueRows } from './site-issues.js';
 import { normalizeUrl } from './utils.js';
 
 const tokenUrl = 'https://oauth2.googleapis.com/token';
 const sheetsApi = 'https://sheets.googleapis.com/v4/spreadsheets';
+const issueSheetSchemaVersion = '2';
 let cachedAccessToken;
 
 function encryptionKey() {
@@ -914,6 +916,117 @@ async function writeDomainResultsRows(spreadsheetId, websites, token) {
   return { spreadsheetUrl: spreadsheetUrlWithTab(spreadsheetId, worksheetId), worksheetTitle, worksheetId };
 }
 
+async function writeIssueCategoryRows(spreadsheetId, category, websites, token) {
+  const worksheet = await ensureDailyWorksheet(spreadsheetId, token, category, SITE_ISSUE_SHEET_HEADERS);
+  const encodedId = encodeURIComponent(spreadsheetId);
+  const range = (cells) => worksheetRange(worksheet.worksheetTitle, cells);
+  const rows = [SITE_ISSUE_SHEET_HEADERS, ...siteIssueRows(websites, category)];
+  await sheetsRequest(`${sheetsApi}/${encodedId}/values/${range('A:E')}:clear`, token, {
+    method: 'POST',
+    body: JSON.stringify({})
+  });
+  await sheetsRequest(`${sheetsApi}/${encodedId}/values/${range(`A1:D${rows.length}`)}?valueInputOption=RAW`, token, {
+    method: 'PUT',
+    body: JSON.stringify({ values: rows })
+  });
+  return {
+    spreadsheetUrl: spreadsheetUrlWithTab(spreadsheetId, worksheet.worksheetId),
+    rows: rows.length - 1
+  };
+}
+
+export async function createIssueResultsSheet() {
+  const { values, token } = await connectedAccount();
+  const websites = await Website.find({ active: true })
+    .sort({ sortOrder: 1, _id: 1 })
+    .populate('lastCheck')
+    .lean();
+  const spreadsheet = await sheetsRequest(sheetsApi, token, {
+    method: 'POST',
+    body: JSON.stringify({
+      properties: { title: 'Website Monitor Issue Reports' },
+      sheets: SITE_ISSUE_CATEGORIES.map((title) => ({
+        properties: {
+          title,
+          gridProperties: {
+            frozenRowCount: 1,
+            rowCount: Math.max(config.maxWebsites + 1, 1000),
+            columnCount: SITE_ISSUE_SHEET_HEADERS.length
+          }
+        }
+      }))
+    })
+  });
+  if (!spreadsheet.spreadsheetId) throw new Error('Google did not return the new issue spreadsheet ID.');
+  if ([values.spreadsheetId, values.trafficOutputSpreadsheetId].includes(spreadsheet.spreadsheetId)) {
+    throw new Error('Google returned a spreadsheet already used by another results destination.');
+  }
+  const firstSheet = spreadsheet.sheets?.find(({ properties }) => properties?.title === SITE_ISSUE_CATEGORIES[0]);
+  if (!firstSheet?.properties?.sheetId && firstSheet?.properties?.sheetId !== 0) {
+    throw new Error('Google did not create the issue report tabs.');
+  }
+  const spreadsheetUrl = spreadsheetUrlWithTab(spreadsheet.spreadsheetId, firstSheet.properties.sheetId);
+  await saveSettings({
+    issueSpreadsheetId: spreadsheet.spreadsheetId,
+    issueSpreadsheetUrl: spreadsheetUrl,
+    lastIssueSpreadsheetId: spreadsheet.spreadsheetId,
+    lastIssueSpreadsheetUrl: spreadsheetUrl,
+    issueSyncError: ''
+  });
+
+  try {
+    for (const category of SITE_ISSUE_CATEGORIES) {
+      await writeIssueCategoryRows(spreadsheet.spreadsheetId, category, websites, token);
+    }
+    await saveSettings({
+      issueLastSyncAt: new Date().toISOString(),
+      issueLastCategory: 'All categories',
+      issueSheetSchemaVersion,
+      issueSyncError: ''
+    });
+  } catch (error) {
+    await saveSettings({ issueSyncError: error.message });
+    throw error;
+  }
+  return { spreadsheetUrl, created: true };
+}
+
+export async function syncIssueCategoryToSheet(category) {
+  if (!SITE_ISSUE_CATEGORIES.includes(category)) throw new Error('Choose a valid Site Check issue category.');
+  const values = await readSettings();
+  if (!values.issueSpreadsheetId || !values.refreshToken) {
+    throw new Error('Create an independent Site Check Issues spreadsheet before syncing a category.');
+  }
+
+  try {
+    const websites = await Website.find({ active: true })
+      .sort({ sortOrder: 1, _id: 1 })
+      .populate('lastCheck')
+      .lean();
+    const token = await accessToken(decryptSecret(values.refreshToken));
+    const categoriesToSync = values.issueSheetSchemaVersion === issueSheetSchemaVersion
+      ? [category]
+      : SITE_ISSUE_CATEGORIES;
+    let selectedResult;
+    for (const issueCategory of categoriesToSync) {
+      const result = await writeIssueCategoryRows(values.issueSpreadsheetId, issueCategory, websites, token);
+      if (issueCategory === category) selectedResult = result;
+    }
+    await saveSettings({
+      issueSpreadsheetUrl: selectedResult.spreadsheetUrl,
+      lastIssueSpreadsheetUrl: selectedResult.spreadsheetUrl,
+      issueLastSyncAt: new Date().toISOString(),
+      issueLastCategory: categoriesToSync.length > 1 ? 'All categories' : category,
+      issueSheetSchemaVersion,
+      issueSyncError: ''
+    });
+    return { ...selectedResult, migrated: categoriesToSync.length > 1 };
+  } catch (error) {
+    await saveSettings({ issueSyncError: error.message });
+    throw error;
+  }
+}
+
 export function googleSheetsConfigured() {
   return Boolean(config.googleOAuthClientId && config.googleOAuthClientSecret);
 }
@@ -983,6 +1096,10 @@ export async function googleSheetsStatus() {
     spreadsheetUrl: values.spreadsheetUrl || null,
     domainSpreadsheetUrl: values.domainSpreadsheetId === values.spreadsheetId ? values.domainSpreadsheetUrl || null : null,
     trafficSpreadsheetUrl: values.trafficOutputSpreadsheetUrl || null,
+    issueSpreadsheetUrl: values.issueSpreadsheetUrl || null,
+    issueSyncError: values.issueSyncError || null,
+    issueLastSyncAt: values.issueLastSyncAt || null,
+    issueLastCategory: values.issueLastCategory || null,
     // Results that are saved in the monitor but not yet written to the sheet.
     pending: connected && values.spreadsheetId ? await pendingSheetRowCount() : 0,
     lastSyncError: values.lastSyncError || null,
@@ -1013,7 +1130,15 @@ async function disconnectRevokedGoogleAccount() {
         'googleSheets:domainSpreadsheetUrl',
         'googleSheets:trafficOutputSpreadsheetId',
         'googleSheets:trafficOutputSpreadsheetUrl',
-        'googleSheets:trafficOutputWorksheetTitle'
+        'googleSheets:trafficOutputWorksheetTitle',
+        'googleSheets:issueSpreadsheetId',
+        'googleSheets:issueSpreadsheetUrl',
+        'googleSheets:lastIssueSpreadsheetId',
+        'googleSheets:lastIssueSpreadsheetUrl',
+        'googleSheets:issueSyncError',
+        'googleSheets:issueLastSyncAt',
+        'googleSheets:issueLastCategory',
+        'googleSheets:issueSheetSchemaVersion'
       ]
     }
   });
@@ -1073,8 +1198,10 @@ export async function createResultsSheet(websites, {
   const existingSpreadsheetId = mode === 'existing'
     ? spreadsheetIdFromUrl(requestedSpreadsheetUrl)
     : mode === 'reuse' ? values[keys.spreadsheetId] || values[keys.lastSpreadsheetId] : null;
-  const otherSpreadsheetId = scope === 'traffic' ? values.spreadsheetId : values.trafficOutputSpreadsheetId;
-  if (existingSpreadsheetId && existingSpreadsheetId === otherSpreadsheetId) {
+  const otherSpreadsheetIds = scope === 'traffic'
+    ? [values.spreadsheetId, values.issueSpreadsheetId]
+    : [values.trafficOutputSpreadsheetId, values.issueSpreadsheetId];
+  if (existingSpreadsheetId && otherSpreadsheetIds.includes(existingSpreadsheetId)) {
     throw new Error('Traffic Check and Site Check + Domain & Hosting must use separate spreadsheets.');
   }
 
@@ -1478,6 +1605,28 @@ export async function syncPendingSheetRows({ force = false, batchSize = 100, max
 }
 
 export async function disableGoogleSheetSync(scope = 'site') {
+  if (scope === 'issues') {
+    const values = await readSettings();
+    if (values.issueSpreadsheetId && values.issueSpreadsheetUrl) {
+      await saveSettings({
+        lastIssueSpreadsheetId: values.issueSpreadsheetId,
+        lastIssueSpreadsheetUrl: values.issueSpreadsheetUrl
+      });
+    }
+    await Setting.deleteMany({
+      key: {
+        $in: [
+          'googleSheets:issueSpreadsheetId',
+          'googleSheets:issueSpreadsheetUrl',
+          'googleSheets:issueSyncError',
+          'googleSheets:issueLastSyncAt',
+          'googleSheets:issueLastCategory',
+          'googleSheets:issueSheetSchemaVersion'
+        ]
+      }
+    });
+    return;
+  }
   const keys = sheetSettingKeys(scope);
   const values = await readSettings();
   if (values[keys.spreadsheetId] && values[keys.spreadsheetUrl]) {

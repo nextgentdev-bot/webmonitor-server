@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { config } from './config.js';
 import { Setting, TrafficSheetSync, Website } from './models.js';
-import { createGoogleAuthorizationUrl, createResultsSheet, disableGoogleSheetSync, exchangeGoogleAuthorizationCode, formatGoogleSheetStatus, queueTrafficReportToSheet, syncDomainHostingToSheet, syncDomainResultsToSheet, syncPendingTrafficSheetRows, syncWebsiteStatusToSheet } from './google-sheets.js';
+import { createGoogleAuthorizationUrl, createIssueResultsSheet, createResultsSheet, disableGoogleSheetSync, exchangeGoogleAuthorizationCode, formatGoogleSheetStatus, queueTrafficReportToSheet, syncDomainHostingToSheet, syncDomainResultsToSheet, syncIssueCategoryToSheet, syncPendingTrafficSheetRows, syncWebsiteStatusToSheet } from './google-sheets.js';
 
 const homepage = { statusCode: 200, sslValid: true, blank: false, timedOut: false };
 
@@ -87,6 +87,7 @@ test('creates a results sheet and updates completed check rows', async () => {
   const professionalFormattingRequests = [];
   let spreadsheetCreates = 0;
   let trafficSpreadsheetCreates = 0;
+  let issueSpreadsheetCreates = 0;
   let dateTabTitle = '';
   let dateTabSheetId = 9;
   let dateTabRenamed = false;
@@ -215,6 +216,18 @@ test('creates a results sheet and updates completed check rows', async () => {
           })
         };
       }
+      if (request.properties.title === 'Website Monitor Issue Reports') {
+        issueSpreadsheetCreates += 1;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            spreadsheetId: 'created-issue-sheet',
+            spreadsheetUrl: 'https://docs.google.com/spreadsheets/d/created-issue-sheet/edit',
+            sheets: request.sheets.map(({ properties }, index) => ({ properties: { sheetId: index, title: properties.title } }))
+          })
+        };
+      }
       spreadsheetCreates += 1;
       dateTabTitle = request.sheets[0].properties.title;
       hasDateTab = true;
@@ -293,6 +306,22 @@ test('creates a results sheet and updates completed check rows', async () => {
           spreadsheetId: 'created-traffic-sheet',
           spreadsheetUrl: 'https://docs.google.com/spreadsheets/d/created-traffic-sheet/edit',
           sheets: [{ properties: { sheetId: 0, title: trafficTabTitle } }]
+        })
+      };
+    }
+    if (url === 'https://sheets.googleapis.com/v4/spreadsheets/created-issue-sheet' || url.startsWith('https://sheets.googleapis.com/v4/spreadsheets/created-issue-sheet?fields=')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          spreadsheetId: 'created-issue-sheet',
+          spreadsheetUrl: 'https://docs.google.com/spreadsheets/d/created-issue-sheet/edit',
+          sheets: [
+            'Homepage load time',
+            'Homepage availability',
+            'News',
+            'Contact'
+          ].map((title, index) => ({ properties: { sheetId: index, title } }))
         })
       };
     }
@@ -700,6 +729,81 @@ test('creates a results sheet and updates completed check rows', async () => {
     assert.equal(reusedTrafficSheet.created, false);
     assert.equal(reusedTrafficSheet.spreadsheetUrl, newTrafficSheet.spreadsheetUrl);
     assert.equal(trafficSpreadsheetCreates, 1);
+
+    domainRowsForSync = [
+      {
+        name: 'News Site',
+        url: 'https://news.example',
+        active: true,
+        sortOrder: 0,
+        lastCheck: {
+          status: 'critical',
+          finishedAt: '2026-12-13T10:00:00.000Z',
+          issues: ['Desktop News: Not found.', 'Mobile Contact: HTTP 404.']
+        }
+      },
+      {
+        name: 'Paused Site',
+        url: 'https://paused.example',
+        active: false,
+        sortOrder: 1,
+        lastCheck: { status: 'warning', issues: ['Desktop News: Not found.'] }
+      }
+    ];
+    const issueSheet = await createIssueResultsSheet();
+    assert.equal(issueSheet.created, true);
+    assert.equal(issueSheet.spreadsheetUrl, 'https://docs.google.com/spreadsheets/d/created-issue-sheet/edit#gid=0');
+    assert.equal(issueSpreadsheetCreates, 1);
+    const initialNewsRows = findSheetWrite(({ url, body }) =>
+      url.includes('created-issue-sheet/values/')
+      && url.includes("'News'")
+      && body.values[1]?.[0] === 'https://news.example'
+    );
+    assert.ok(initialNewsRows, JSON.stringify(sheetWrites.filter(({ url }) => url.includes('created-issue-sheet/values/'))));
+    assert.deepEqual(initialNewsRows.body.values, [
+      ['Website URL', 'Check Status', 'Issue Details', 'Last Checked'],
+      ['https://news.example', 'critical', 'Desktop News: Not found.', '2026-12-13T10:00:00.000Z']
+    ]);
+    assert.ok(sheetClears.some((url) => url.includes('created-issue-sheet/values/') && url.includes("'News'")));
+
+    const issueClearsBeforeMigration = sheetClears.filter((url) => url.includes('created-issue-sheet/values/')).length;
+    storedSettings.delete('googleSheets:issueSheetSchemaVersion');
+    const issueSync = await syncIssueCategoryToSheet('Contact');
+    assert.equal(issueSync.rows, 1);
+    assert.equal(issueSync.migrated, true);
+    assert.equal(issueSync.spreadsheetUrl, 'https://docs.google.com/spreadsheets/d/created-issue-sheet/edit#gid=3');
+    assert.equal(
+      sheetClears.filter((url) => url.includes('created-issue-sheet/values/')).length - issueClearsBeforeMigration,
+      4
+    );
+    assert.equal(storedSettings.get('googleSheets:issueSheetSchemaVersion'), '2');
+    assert.ok(findSheetWrite(({ url, body }) =>
+      url.includes('created-issue-sheet/values/')
+      && url.includes("'Contact'")
+      && body.values[1]?.[2] === 'Mobile Contact: HTTP 404.'
+    ));
+    domainRowsForSync = [];
+    const clearedIssueSync = await syncIssueCategoryToSheet('News');
+    assert.equal(clearedIssueSync.rows, 0);
+    assert.ok(findSheetWrite(({ url, body }) =>
+      url.includes('created-issue-sheet/values/')
+      && url.includes("'News'")
+      && body.values.length === 1
+      && body.values[0][0] === 'Website URL'
+    ));
+    await assert.rejects(createResultsSheet([{
+      name: 'Example',
+      url: 'https://example.com',
+      sortOrder: 0
+    }], {
+      scope: 'site',
+      mode: 'existing',
+      spreadsheetUrl: 'https://docs.google.com/spreadsheets/d/created-issue-sheet/edit'
+    }), /must use separate spreadsheets/);
+
+    await disableGoogleSheetSync('issues');
+    assert.equal(storedSettings.has('googleSheets:issueSpreadsheetId'), false);
+    assert.equal(storedSettings.get('googleSheets:lastIssueSpreadsheetId'), 'created-issue-sheet');
 
     await disableGoogleSheetSync('site');
     assert.equal(storedSettings.has('googleSheets:spreadsheetId'), false);

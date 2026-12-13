@@ -13,7 +13,7 @@ import { cancelTrafficRun, deleteTrafficWebsites, enqueueTrafficRun, migrateLega
 import { analyticsDateRangeError, discoverGoogleTrafficProperties, inspectGoogleAnalyticsReports, inspectGoogleTraffic, isValidSearchConsoleSiteUrl, latestTrafficUpdate, matchAnalyticsProperty, matchSearchConsoleSite, searchConsoleToday, trafficDateRange, trafficReportRangeErrors } from './google-traffic.js';
 import { buildCheckPauseUpdate } from './check-options.js';
 import { countHealthyWebsites, countOpenPriorityChecks, latestCheckPerWebsite, nameFromUrl, normalizeUrl, parseBulkText, summarizeWebsiteProgress, toCsv } from './utils.js';
-import { createGoogleAuthorizationUrl, createResultsSheet, disableGoogleSheetSync, exchangeGoogleAuthorizationCode, googleSheetsStatus, pendingSheetRowCount, queueTrafficReportToSheet, syncDomainHostingToSheet, syncDomainResultsToSheet, syncPendingSheetRows } from './google-sheets.js';
+import { createGoogleAuthorizationUrl, createIssueResultsSheet, createResultsSheet, disableGoogleSheetSync, exchangeGoogleAuthorizationCode, googleSheetsStatus, pendingSheetRowCount, queueTrafficReportToSheet, syncDomainHostingToSheet, syncDomainResultsToSheet, syncIssueCategoryToSheet, syncPendingSheetRows } from './google-sheets.js';
 
 const app = express(); const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } });
 app.use(cors({ origin: config.clientOrigin })); app.use(express.json({ limit: '2mb' }));
@@ -165,9 +165,20 @@ app.post('/api/google-sheets/sync-domain-now', async (_req, res, next) => {
 		res.json(await syncDomainResultsToSheet());
 	} catch (error) { next(error); }
 });
+app.post('/api/google-sheets/issues/create', async (_req, res, next) => {
+	try {
+		res.status(201).json(await createIssueResultsSheet());
+	} catch (error) { next(error); }
+});
+app.post('/api/google-sheets/issues/sync', async (req, res, next) => {
+	try {
+		res.json(await syncIssueCategoryToSheet(req.body?.category));
+	} catch (error) { next(error); }
+});
 app.delete('/api/google-sheets/sync', async (req, res, next) => {
 	try {
-		await disableGoogleSheetSync(req.body?.scope === 'traffic' ? 'traffic' : 'site');
+		const scope = ['traffic', 'issues'].includes(req.body?.scope) ? req.body.scope : 'site';
+		await disableGoogleSheetSync(scope);
 		res.json({ ok: true });
 	} catch (error) { next(error); }
 });
