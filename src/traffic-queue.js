@@ -52,20 +52,27 @@ export async function migrateLegacyTrafficWebsites() {
   return operations.length;
 }
 
-export async function enqueueTrafficRun(now = new Date(), customRanges = null) {
+export async function enqueueTrafficRun(now = new Date(), customRanges = null, websiteIds = null) {
   await migrateLegacyTrafficWebsites();
   const activeRun = await TrafficRun.findOne({ status: 'running' }).sort({ startedAt: -1 }).lean();
   if (activeRun) return { created: false, reason: 'A Traffic Check is already running.', run: activeRun };
 
+  const selectedIds = websiteIds?.length ? [...new Set(websiteIds.map(String))] : null;
   const websites = await TrafficWebsite.find({
     active: true,
+    ...(selectedIds ? { _id: { $in: selectedIds } } : {}),
     $or: [
       { 'traffic.analyticsPropertyId': { $exists: true, $nin: ['', null] } },
       { 'traffic.searchConsoleSiteUrl': { $exists: true, $nin: ['', null] } }
     ]
   }).sort({ sortOrder: 1, _id: 1 }).limit(config.maxWebsites).select('_id').lean();
   if (!websites.length) {
-    return { created: false, reason: 'Map at least one GA4 property or Search Console site to an active website first.' };
+    return {
+      created: false,
+      reason: selectedIds
+        ? 'No selected active Traffic Check websites have a Google property mapped.'
+        : 'Map at least one GA4 property or Search Console site to an active website first.'
+    };
   }
 
   const defaultRange = trafficDateRange(now);

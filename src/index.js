@@ -590,9 +590,50 @@ app.post('/api/traffic/sites/bulk-delete', async (req, res, next) => {
 		res.json({ deleted });
 	} catch (error) { next(error); }
 });
+app.post('/api/traffic/sites/bulk-action', async (req, res, next) => {
+	try {
+		const { action, ids: requestedIds } = req.body || {};
+		if (!['pause', 'resume'].includes(action)) {
+			return res.status(400).json({ error: 'Choose pause or resume for the selected Traffic Check websites.' });
+		}
+		if (!Array.isArray(requestedIds) || requestedIds.length === 0) {
+			return res.status(400).json({ error: 'Select at least one Traffic Check website.' });
+		}
+		if (requestedIds.some((id) => typeof id !== 'string' || !/^[a-f\d]{24}$/i.test(id))) {
+			return res.status(400).json({ error: 'The selected website IDs are invalid.' });
+		}
+
+		const ids = [...new Set(requestedIds.map((id) => id.toLowerCase()))];
+		if (ids.length > config.maxWebsites) {
+			return res.status(400).json({ error: `Select no more than ${config.maxWebsites} websites at a time.` });
+		}
+		await migrateLegacyTrafficWebsites();
+		const result = await TrafficWebsite.updateMany({
+			_id: { $in: ids },
+			'traffic.status': { $nin: ['pending', 'processing'] }
+		}, { $set: { active: action === 'resume' } });
+		const matchedCount = result.matchedCount ?? result.n ?? 0;
+		const updated = result.modifiedCount ?? result.nModified ?? 0;
+		res.json({ updated, skipped: ids.length - matchedCount });
+	} catch (error) { next(error); }
+});
 app.post('/api/traffic/runs', async (req, res, next) => {
 	try {
 		await migrateLegacyTrafficWebsites();
+		const requestedWebsiteIds = req.body?.websiteIds;
+		let websiteIds = null;
+		if (requestedWebsiteIds !== undefined) {
+			if (!Array.isArray(requestedWebsiteIds) || requestedWebsiteIds.length === 0) {
+				return res.status(400).json({ error: 'Select at least one Traffic Check website to run.' });
+			}
+			if (requestedWebsiteIds.some((id) => typeof id !== 'string' || !/^[a-f\d]{24}$/i.test(id))) {
+				return res.status(400).json({ error: 'The selected website IDs are invalid.' });
+			}
+			websiteIds = [...new Set(requestedWebsiteIds.map((id) => id.toLowerCase()))];
+			if (websiteIds.length > config.maxWebsites) {
+				return res.status(400).json({ error: `Select no more than ${config.maxWebsites} websites at a time.` });
+			}
+		}
 		const analyticsRange = req.body?.analyticsRange || {};
 		const searchConsoleRange = req.body?.searchConsoleRange || {};
 		const rangeErrors = trafficReportRangeErrors({
@@ -608,7 +649,7 @@ app.post('/api/traffic/runs', async (req, res, next) => {
 		if (errors.length) return res.status(400).json({ error: errors.join(' ') });
 		const google = await googleSheetsStatus();
 		if (!google.connected) return res.status(400).json({ error: 'Connect Google and grant the Analytics and Search Console permissions first.' });
-		const result = await enqueueTrafficRun(new Date(), { analyticsRange, searchConsoleRange });
+		const result = await enqueueTrafficRun(new Date(), { analyticsRange, searchConsoleRange }, websiteIds);
 		res.status(result.created ? 201 : 200).json(result);
 	} catch (error) { next(error); }
 });

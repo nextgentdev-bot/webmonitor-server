@@ -3,7 +3,7 @@ import test from 'node:test';
 import { Setting, TrafficRun, TrafficSheetSync, TrafficWebsite, Website } from './models.js';
 import { cancelTrafficRun, claimNextTrafficCheck, completeTrafficCheck, deleteTrafficWebsites, enqueueDailyTrafficRun, enqueueTrafficRun, migrateLegacyTrafficWebsites } from './traffic-queue.js';
 
-test('queues active websites with either traffic source mapped', async (t) => {
+test('queues selected active websites with either traffic source mapped', async (t) => {
   const originals = {
     settingFindOne: Setting.findOne,
     findOne: TrafficRun.findOne,
@@ -41,10 +41,12 @@ test('queues active websites with either traffic source mapped', async (t) => {
 
   const analyticsRange = { startDate: '2024-01-01', endDate: '2024-01-14' };
   const searchConsoleRange = { startDate: '2023-12-15', endDate: '2024-01-14' };
-  const result = await enqueueTrafficRun(new Date('2024-01-30T00:00:00Z'), { analyticsRange, searchConsoleRange });
+  const websiteIds = ['site-a', 'site-b'];
+  const result = await enqueueTrafficRun(new Date('2024-01-30T00:00:00Z'), { analyticsRange, searchConsoleRange }, websiteIds);
 
   assert.equal(result.created, true);
   assert.equal(websiteFilter.active, true);
+  assert.deepEqual(websiteFilter._id, { $in: websiteIds });
   assert.deepEqual(websiteFilter.$or, [
     { 'traffic.analyticsPropertyId': { $exists: true, $nin: ['', null] } },
     { 'traffic.searchConsoleSiteUrl': { $exists: true, $nin: ['', null] } }
