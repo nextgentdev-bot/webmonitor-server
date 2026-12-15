@@ -140,6 +140,8 @@ const trafficWebsiteSchema = new mongoose.Schema({
   name: { type: String, required: true, trim: true },
   url: { type: String, required: true, unique: true, trim: true },
   active: { type: Boolean, default: true },
+  pauseReason: { type: String, trim: true, default: '' },
+  pausedAt: { type: Date, default: null },
   traffic: trafficFields(),
   sortOrder: { type: Number, index: true }
 }, { timestamps: true });

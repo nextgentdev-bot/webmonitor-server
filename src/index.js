@@ -10,6 +10,7 @@ import { Check, DomainRun, Run, Setting, TrafficRun, TrafficWebsite, Website } f
 import { cancelRun, enqueueRun, maybeFinalizeRun, reconcileLastCheck, runDetails } from './queue.js';
 import { cancelDomainRun, enqueueDomainRun, reconcileDomainRuns } from './domain-queue.js';
 import { cancelTrafficRun, deleteTrafficWebsites, enqueueTrafficRun, migrateLegacyTrafficWebsites, reconcileTrafficRuns } from './traffic-queue.js';
+import { buildTrafficSiteStatusUpdate } from './traffic-site-status.js';
 import { analyticsDateRangeError, discoverGoogleTrafficProperties, inspectGoogleAnalyticsReports, inspectGoogleTraffic, isValidSearchConsoleSiteUrl, latestTrafficUpdate, matchAnalyticsProperty, matchSearchConsoleSite, searchConsoleToday, trafficDateRange, trafficReportRangeErrors } from './google-traffic.js';
 import { buildCheckPauseUpdate } from './check-options.js';
 import { countHealthyWebsites, countOpenPriorityChecks, latestCheckPerWebsite, nameFromUrl, normalizeUrl, parseBulkText, summarizeWebsiteProgress, toCsv } from './utils.js';
@@ -418,7 +419,7 @@ app.get('/api/traffic/status', async (_req, res, next) => {
 		await migrateLegacyTrafficWebsites();
 		const [run, websites] = await Promise.all([
 			TrafficRun.findOne().sort({ startedAt: -1 }).lean(),
-			TrafficWebsite.find().sort({ sortOrder: 1, _id: 1 }).select('name url active traffic').lean()
+			TrafficWebsite.find().sort({ sortOrder: 1, _id: 1 }).select('name url active pauseReason pausedAt traffic').lean()
 		]);
 		res.json({ today: trafficDateRange().endDate, searchConsoleToday: searchConsoleToday(), run, websites });
 	} catch (error) { next(error); }
@@ -427,7 +428,7 @@ app.post('/api/traffic/discover', async (_req, res, next) => {
 	try {
 		await migrateLegacyTrafficWebsites();
 		const properties = await discoverGoogleTrafficProperties();
-		const websites = await TrafficWebsite.find().sort({ sortOrder: 1, _id: 1 }).select('name url active traffic').lean();
+		const websites = await TrafficWebsite.find().sort({ sortOrder: 1, _id: 1 }).select('name url active pauseReason pausedAt traffic').lean();
 		const operations = [];
 		const mapped = websites.map((website) => {
 			const update = {};
@@ -593,9 +594,8 @@ app.post('/api/traffic/sites/bulk-delete', async (req, res, next) => {
 app.post('/api/traffic/sites/bulk-action', async (req, res, next) => {
 	try {
 		const { action, ids: requestedIds } = req.body || {};
-		if (!['pause', 'resume'].includes(action)) {
-			return res.status(400).json({ error: 'Choose pause or resume for the selected Traffic Check websites.' });
-		}
+		const statusChange = buildTrafficSiteStatusUpdate(action, req.body?.pauseReason);
+		if (statusChange.error) return res.status(400).json({ error: statusChange.error });
 		if (!Array.isArray(requestedIds) || requestedIds.length === 0) {
 			return res.status(400).json({ error: 'Select at least one Traffic Check website.' });
 		}
@@ -611,7 +611,7 @@ app.post('/api/traffic/sites/bulk-action', async (req, res, next) => {
 		const result = await TrafficWebsite.updateMany({
 			_id: { $in: ids },
 			'traffic.status': { $nin: ['pending', 'processing'] }
-		}, { $set: { active: action === 'resume' } });
+		}, { $set: statusChange.update });
 		const matchedCount = result.matchedCount ?? result.n ?? 0;
 		const updated = result.modifiedCount ?? result.nModified ?? 0;
 		res.json({ updated, skipped: ids.length - matchedCount });
